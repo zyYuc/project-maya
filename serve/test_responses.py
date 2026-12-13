@@ -203,6 +203,34 @@ class Responses(ResponseCase):
             out = json.load(response)
         self.assertEqual((out["status"], self.engine.max_new), ("incomplete", 3))
 
+    def test_codex_compatible_responses_fields_accepted(self):
+        self.script("ok")
+        status, out = self.post(
+            text={"verbosity": "low"},
+            service_tier="priority",
+            reasoning={"effort": "max", "summary": "none"},
+            truncation="auto",
+            prompt_cache_retention="24h",
+            safety_identifier="codex",
+            user="zyyu",
+            stream_options={"include_obfuscation": False},
+            max_tool_calls=8,
+            context_management=[],
+        )
+        self.assertEqual(status, 200, out)
+        self.script('{"count":3}')
+        status, out = self.post(
+            text={"verbosity": "medium", "format": {
+                "type": "json_schema", "name": "count", "description": "item count",
+                "schema": {"type": "object", "properties": {"count": {"type": "integer"}},
+                           "required": ["count"], "additionalProperties": False},
+                "strict": True,
+            }},
+            service_tier=None,
+            truncation=None,
+        )
+        self.assertEqual(status, 200, out)
+
     def test_invalid_and_unsupported_requests_fail_before_generation(self):
         cases = [
             {"store": "true"}, {"previous_response_id": []}, {"background": True},
@@ -217,7 +245,7 @@ class Responses(ResponseCase):
             {"reasoning": {"effort": "low", "generate_summary": "auto"}},
             {"include": ["file_search_call.results"]},
             {"max_output_tokens": 0}, {"max_output_tokens": True}, {"stream": "true"},
-            {"truncation": "auto"}, {"conversation": "conv_1"}, {"input": None}, {"input": []},
+            {"truncation": "invalid"}, {"conversation": "conv_1"}, {"input": None}, {"input": []},
             {"tool_choice": "required"}, {"tools": TOOLS, "tool_choice": {"type": "function", "name": "missing"}},
             {"temperature": "invalid"}, {"metadata": {"job": 12}},
             {"model": {}},
