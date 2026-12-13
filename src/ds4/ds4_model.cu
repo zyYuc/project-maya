@@ -621,6 +621,9 @@ struct Dev {
     bool q_fin_on = false;
     int q_fin_n = 0;
     Finish q_fin;
+    // (MAYA_DS4_ATTN_OL) the attention's KV / indexer chain on st2 beside its q side: the attention's inputs done
+    // (st -> st2), q's norm done (st -> st2, before the indexer's i_wq_b) and the chain's end (st2 -> st)
+    cudaEvent_t ol_go = nullptr, ol_q = nullptr, ol_done = nullptr;
     unsigned* hc_cnt = nullptr;   // (DS4_HC_MIX_SPLIT) hc_mix_split's counters: kWin for st, then kWin for st2
     // (DS4_ATTN_PF) wait_seq_pf's stop word and sink (2 words), its launches' count (each launch's token) and its read
     // ahead's blocks
@@ -1318,6 +1321,21 @@ struct Model::Impl {
     static bool helper_copy_fail(int, void*, const void*, size_t) { return false; }   // (DS4_FLOW_HELPER_FAIL=copy)
     std::vector<int> draft_gpu;       // DS4_DRAFT_GPU: each block's selected device, across TP groups
     bool spec_win = false;            // the window being run is a draft's verification (layer() keeps backups)
+    // DS4_ROUTE_PRIOR (MAYA_DS4_ROUTE_PRIOR; CHANGES THE ANSWERS, 0 = off): a decoded token's, a verify window's and the
+    // drafter's routing (the async path's route_publish / route_pair) add route_prior to the selection score of each
+    // expert this GPU holds in VRAM; the weights stay the router's.  prior_now is route_prior while step(), verify(),
+    // step_runs() or the drafter run, 0 otherwise - a prompt's windows (feed_windows) and its chunks route as before
+    float route_prior = 0.0f;
+    float prior_now = 0.0f;
+    struct PriorScope {   // prior_now = v for a scope, then back
+        float& at;
+        const float was;
+        PriorScope(float& a, float v) : at(a), was(a) { a = v; }
+        ~PriorScope() { at = was; }
+    };
+    // the prior a layer's routing takes now: none where every expert is in VRAM (the same bonus for all would only
+    // round the scores differently)
+    float prior_for(const Layer& l) const { return prior_now > 0.0f && l.n_vram < l.n_exp ? prior_now : 0.0f; }
     // verify windows run: for the DSpark drafter's drafts, or for prompt lookup's (Options::lookup) without it
     bool spec_bufs() const { return g.n_mtp > 0 || o.lookup; }
     float* h_taps = nullptr;          // pinned [kWin][targets][dim]: the last window's taps (each block device's seeding
@@ -2671,6 +2689,12 @@ struct Model::Impl {
     }
     int abl_seq() const { return sqs.empty() || sq_pt < 0 || sq_pt >= (int) abl_on.size() ? 0 : sq_pt; }
     bool abl_row(int seq) const { return seq >= 0 && seq < (int) abl_on.size() && abl_on[(size_t) seq] != 0; }
+    bool ablate_active(const Dev& d, int T, const WinPlan& wp) const {
+        if (d.abl_r == nullptr || abl_on.empty()) return false;
+        if (wp.nrow <= 0 || wp.nrow != T) return abl_on[(size_t) abl_seq()] != 0;
+        for (int t = 0; t < T; ++t) if (abl_row(wp.rseq[t])) return true;
+        return false;
+    }
     static const Layer& member(const Layer& l, int m) { return m == 0 ? l : l.mates[(size_t) m - 1]; }
     // bytes of a VRAM slot of l's experts (a member's part of each, in a group)
     static size_t unit(const Layer& l) { return l.nm > 1 ? l.hblob : l.blob; }
@@ -3875,6 +3899,9 @@ struct Model::Impl {
             CK(cudaStreamCreateWithPriority(&d.st2, cudaStreamNonBlocking, greatest));
             CK(cudaEventCreateWithFlags(&d.hc_go, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&d.hc_done, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&d.ol_go, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&d.ol_q, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&d.ol_done, cudaEventDisableTiming));
             {   // what other programs hold on it (this process: its context only, so far) - the plan below works around
                 // it, so the experts it would have held go to the CPU lane: said loudly, not only in the placement lines
                 size_t fr = 0, tot = 0;
@@ -4104,6 +4131,19 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: a decoded token's router stage on the lead in two launches: its gate and "
                                      "the next layer's, then the routing and the guesses (DS4_ROUTE_FUSE)%s\n",
                              route_fuse_win ? "; a decode window's rows too (DS4_ROUTE_FUSE=2)" : "");
+        }
+        if (const char* v = ds4_env("DS4_ROUTE_PRIOR")) {   // (MAYA_DS4_ROUTE_PRIOR)
+            char* end = nullptr;
+            const float f = std::strtof(v, &end);
+            if (end == v || *end != '\0' || !std::isfinite(f) || f < 0.0f) {
+                err = std::string("DS4_ROUTE_PRIOR=") + v + ": a number >= 0 (0 = off)";
+                return false;
+            }
+            route_prior = f;
+            if (route_prior > 0.0f)
+                std::fprintf(stderr, "ds4: DS4_ROUTE_PRIOR=%g: decode, verify windows and the drafter pick an expert held "
+                                     "in VRAM with %g more on its routing score, weights unchanged (changes the "
+                                     "answers; prompts route as before)\n", route_prior, route_prior);
         }
         if (helper_id >= 0 && !helper_open(err)) return false;
         if (helper_shared) {
@@ -6558,15 +6598,19 @@ struct Model::Impl {
             int mi = 0;
             for (int m = 0; m < l0.nm; ++m)
                 if (member(l0, m).dev == di) mi = m;
-            if (S.cp >= (size_t) P) CK(cudaStreamWaitEvent(c.cs, c.freed[half], 0));
             uint8_t* sb = nullptr;   // in place: the batch's regions in the part's staging slots
             bool staged = false;     // (a batch of copies in place, alone: nothing to stage)
             for (int i = 0; i < bt.n && !staged; ++i)
                 staged = stage_needed(l0, l0.host_list[(size_t) (bt.j0 + i)]);
             // (DS4_FLOW_HELPER, EXL3: each item's source decided once - its staging and its copy must agree)
             std::vector<const uint8_t*> pool((size_t) bt.n, nullptr);
-            if (c.stage != nullptr && staged) {
-                if (S.cp >= (size_t) P) CK(cudaEventSynchronize(c.filled[half]));   // (its last batch's copies out)
+            const bool reuse = S.cp >= (size_t) P;
+            const bool use_stage = c.stage != nullptr && staged;
+            // Release the host staging buffer while the previous copy is still the only batch in scope.
+            // The next batch's GPU ring dependency must be queued after this host wait.
+            if (reuse && use_stage) CK(cudaEventSynchronize(c.filled[half]));
+            if (reuse) CK(cudaStreamWaitEvent(c.cs, c.freed[half], 0));
+            if (use_stage) {
                 sb = c.stage + (size_t) half * (c.ring_n / P) * c.stage_stride;
                 for (int i = 0; i < bt.n; ++i) pool[(size_t) i] = x3_pool(l0, l0.host_list[(size_t) (bt.j0 + i)]);
                 std::atomic<bool> bad{false};
@@ -18479,6 +18523,17 @@ struct Model::Impl {
         }
         return true;
     }
+    // mv() on a stream of the caller's (MAYA_DS4_ATTN_OL: the attention's KV / indexer chain on st2)
+    bool mv_s(cudaStream_t s, std::initializer_list<x3::MvJob> jobs, std::string& err) {
+        x3::MvJob j[x3::kMaxMvJobs];
+        int n = 0;
+        for (const x3::MvJob& x : jobs) j[n++] = x;
+        if (!mv_any(j, n, s)) {
+            err = "exl3 mv failed";
+            return false;
+        }
+        return true;
+    }
     bool mv_n(Dev& d, x3::MvJob* j, int n, std::string& err, const gg::PreQ8* pre = nullptr) {
         for (int a = 0; a < n; a += x3::kMaxMvJobs)
             if (!mv_any(j + a, std::min(x3::kMaxMvJobs, n - a), d.st, pre)) {
@@ -18658,6 +18713,7 @@ struct Model::Impl {
     // running product at least cum_min) - the lazy head stops where it stops, but not before min_n rows
     bool draft_(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err, int max_n = 0,
                 float conf_min = 0.0f, float cum_min = 0.0f, int min_n = 0) {
+        PriorScope ps(prior_now, route_prior);   // (the DSpark blocks route through layer() too)
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (peer_ar_failed.load(std::memory_order_relaxed)) {
             err = "peer all-reduce failed; model reload required";
@@ -18977,6 +19033,7 @@ struct Model::Impl {
     }
     bool draft_multi_(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
                       std::vector<std::vector<float>>& conf, std::string& err) {
+        PriorScope ps(prior_now, route_prior);
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;
         WinPlan dp;   // (the rows: conversation sv[c]'s block at rows c * T .., its positions pos ..)
         dp.nrow = NR;
@@ -19334,7 +19391,11 @@ struct Model::Impl {
         for (int i = 0; i < n; ++i) tk[i + 1] = drafts[(size_t) i];
         spec_win = true;
         const double tv = now_ms();
-        const bool ok = forward(tk, T, T, err, 0);   // (a window streams nothing - the lane is a decoded token's)
+        bool ok;
+        {
+            PriorScope ps(prior_now, route_prior);
+            ok = forward(tk, T, T, err, 0);   // (a window streams nothing - the lane is a decoded token's)
+        }
         st.verify_ms += now_ms() - tv;
         spec_win = false;
         if (!ok) return false;
@@ -19477,7 +19538,11 @@ struct Model::Impl {
     bool step(int token, bool want_logits, std::string& err) {
         main_at.store("a decode step", std::memory_order_relaxed);
         tok_ab_begin();
-        const bool ok = forward(&token, 1, want_logits ? 1 : 0, err);
+        bool ok;
+        {
+            PriorScope ps(prior_now, route_prior);
+            ok = forward(&token, 1, want_logits ? 1 : 0, err);
+        }
         tok_ab_end(1, ok);
         return ok;
     }
@@ -23540,15 +23605,17 @@ struct Model::Impl {
     }
 
     // a source's new cache rows (src on device `from`, bytes of them) to the same place of its other devices' copies,
-    // through pinned memory: the copy out on the source's stream, each copy in on its device's stream after it
+    // through pinned memory: the copy out on the stream the rows were written on (the caller's - the ol path's second
+    // stream writes them there; a copy out on the device's own stream would race it and ship the rows a stale stage
+    // holds), each copy in on its device's stream after it
     bool replicate(std::vector<uint8_t*>& copies, uint8_t* stage, cudaEvent_t ev, const uint8_t* src, size_t at,
-                   size_t bytes, int from, std::string& err) {
+                   size_t bytes, int from, cudaStream_t s, std::string& err) {
         bool any = false;
         for (size_t od = 0; od < devs.size(); ++od) any = any || (copies[od] != nullptr && (int) od != from);
         if (!any) return true;
         Dev& d = devs[(size_t) from];
-        CK(cudaMemcpyAsync(stage, src, bytes, cudaMemcpyDeviceToHost, d.st));
-        CK(cudaEventRecord(ev, d.st));
+        CK(cudaMemcpyAsync(stage, src, bytes, cudaMemcpyDeviceToHost, s));
+        CK(cudaEventRecord(ev, s));
         for (size_t od = 0; od < devs.size(); ++od) {
             if (copies[od] == nullptr || (int) od == from) continue;
             Dev& o2 = devs[od];
@@ -23593,8 +23660,9 @@ struct Model::Impl {
     // buffers: the compressor, the indexer and its top k, the new compressed rows - each query's selected count to
     // nsel[t] and the compressed KV it selects from to ckv (a layer without them: neither touched)
     bool attn_sel(Layer& l, int mi, Dev& d, int64_t p0, int T, int r0, const WinPlan& wp, const AttnSeq& A,
-                  std::string& err, int snap, int* nsel, const void*& ckv) {
-        cudaStream_t s = d.st;
+                  std::string& err, int snap, int* nsel, const void*& ckv, cudaStream_t s_ = nullptr,
+                  cudaEvent_t qev = nullptr) {
+        cudaStream_t s = s_ != nullptr ? s_ : d.st;   // (MAYA_DS4_ATTN_OL: the chain on st2 beside the q side)
         const int D = g.dim, HD = g.hd;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
         float* ckr = d.ckr + (size_t) r0 * HD;
@@ -23672,7 +23740,7 @@ struct Model::Impl {
             if (l.ix_src) {
                 Src& ks = srcs[(size_t) l.ik_src];
                 if (l.owns_k && ng > 0) {
-                    if (!mv(d, {job(l.i_wk, d.latent, d.ikr, ng, HD, g.ix_hd)}, err)) return false;
+                    if (!mv_s(s, {job(l.i_wk, d.latent, d.ikr, ng, HD, g.ix_hd)}, err)) return false;
                     Finish fi;
                     fi.w = l.ik_norm;
                     fi.eps = g.eps;
@@ -23688,11 +23756,14 @@ struct Model::Impl {
                     //  the next run's copy out must not overwrite rows another device has not copied in yet)
                     if (!wp.par && !replicate((*A.ik), ks.h_ik + (size_t) r0 * ik_rb(), ks.ev_ik, fi.pdst,
                                               (size_t) g_first * ik_rb(),
-                                              (size_t) ng * ik_rb(), l.dev, err))
+                                              (size_t) ng * ik_rb(), l.dev, s, err))
                         return false;
                 }
                 if (clen_max > 0) {
-                    if (!mv(d, {job(l.i_wq_b, qr, d.iq, T, g.q_lora, (size_t) g.ix_heads * g.ix_hd)}, err)) return false;
+                    // (MAYA_DS4_ATTN_OL: i_wq_b reads q's norm, which the q side still writes on st)
+                    if (qev != nullptr) CK(cudaStreamWaitEvent(s, qev, 0));
+                    if (!mv_s(s, {job(l.i_wq_b, qr, d.iq, T, g.q_lora, (size_t) g.ix_heads * g.ix_hd)}, err))
+                        return false;
                     Finish fi;
                     fi.rd = g.rd;
                     fi.pos = (int) p0;
@@ -23773,7 +23844,7 @@ struct Model::Impl {
                 finish(d.latent, ng, HD, HD, fc, s);
                 if (!wp.par && !replicate((*A.ckv), sr.h_ckv + (size_t) r0 * ckv_rb(), sr.ev_ckv, fc.pdst,
                                           (size_t) g_first * ckv_rb(),
-                                          (size_t) ng * ckv_rb(), l.dev, err))
+                                          (size_t) ng * ckv_rb(), l.dev, s, err))
                     return false;
                 if (wp.par && wp.nrow == 0 && mi == 0 && sr.remote) {   // the new rows for the other groups' readers
                     Xfer x;
@@ -23793,6 +23864,68 @@ struct Model::Impl {
             for (int t = 0; t < T; ++t) nsel[t] = lim.n[t] > 0 ? wp.topk[l.il][r0 + t] : 0;
             ckv = (*A.ckv)[(size_t) l.dev];
         }
+        return true;
+    }
+    // (MAYA_DS4_ATTN_OL) attn_core's head and tail apart, for the head to run on st2 beside the q side's GEMVs: the
+    // head is the KV row's finish, the ring and the compressor / indexer chain (attn_sel), the tail the sparse
+    // attention and its output's rotation back - the same kernels in the same streams' order, so the same bits; a
+    // single conversation's window only (no multi step, no --parallel), and st2 free (the hc mixes not on it)
+    bool attn_kv(Layer& l, int mi, Dev& d, int64_t p0, int T, const WinPlan& wp, const AttnSeq& A, std::string& err,
+                 int snap, int* nsel, const void*& ckv, int& ckv_fmt, cudaEvent_t qev) {
+        cudaStream_t s2 = d.st2;
+        const int HD = g.hd;
+        const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
+        float* kvr = d.kvr;
+        Finish fk;
+        fk.w = l.kv_norm;
+        fk.eps = g.eps;
+        fk.rd = g.rd;
+        fk.pos = (int) p0;
+        fk.freqs = freqs;
+        fk.quant = 1;
+        fk.dst = d.ext + (size_t) g.win * HD;
+        fk.dst_stride = HD;
+        // (attn_core's DS4_KV_ONE launch does the ring's read, this finish and the write back in one launch, and
+        //  DS4_FIN_FOLD folds q's rotation into that same launch as its blocks past the window's.  This path splits
+        //  the three apart, so it must do q's rotation itself - attn_core's kv_rows was the only place it ran.)
+        const bool qp = d.q_fin_on;
+        d.q_fin_on = false;
+        if (qp && qev != nullptr) CK(cudaStreamWaitEvent(s2, qev, 0));   // (its input is st's q norm / wq_b output)
+        ring_to_ext(A.win, d.ext, p0, g.win, HD, s2);
+        if (qp) finish(d.q, d.q_fin_n, HD, HD, d.q_fin, s2);
+        finish(kvr, T, HD, HD, fk, s2);
+        ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s2, spec_win ? l.ring_bak : nullptr);
+        ckv = nullptr;   // (a layer without the compressor: as attn_core's, which attn_sel leaves unset)
+        ckv_fmt = kKvFp4;
+        for (int t = 0; t < T; ++t) nsel[t] = 0;
+        return attn_sel(l, mi, d, p0, T, 0, wp, A, err, snap, nsel, ckv, s2, qev);
+    }
+    bool attn_out(Layer& l, Dev& d, int64_t p0, int T, const WinPlan& wp, const AttnSeq& A, const int* nsel,
+                  const void* ckv, int ckv_fmt, std::string& err) {
+        cudaStream_t s = d.st;
+        const int HD = g.hd, NHL = l.ahn, HQ = NHL * HD;
+        const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
+        float* q = d.q;
+        int* topk_r = d.topk;
+        float* o_r = d.o;
+        AttnRows ar;
+        for (int t = 0; t < T; ++t) {
+            const int first = (int) std::max<int64_t>(g.win - p0, t + 1);   // ext row of position max(0, p - win + 1)
+            ar.win0[t] = first;
+            ar.nwin[t] = g.win + t - first + 1;
+            ar.nsel[t] = nsel[t];
+        }
+        (void) A;
+        sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
+                    1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, 0, &d.attn_scr);
+        Finish fo;
+        fo.rd = g.rd;
+        fo.pos = (int) p0;
+        fo.vpp = NHL;
+        fo.freqs = freqs;
+        fo.inverse = 1;
+        fo.quant = 1;
+        finish(o_r, T * NHL, HD, HD, fo, s);
         return true;
     }
     // layer l's attention for T queries from position p0 of one conversation (A), rows r0 .. r0 + T - 1 of the
@@ -24080,6 +24213,15 @@ struct Model::Impl {
         //  rows are one run)
         const bool ma =
             multi_attn && wp.nrow > 0 && d.mext != nullptr && ma_plan(wp.rseq, wp.rpos, T, g.win, l.mtp, d.mplan);
+        // (MAYA_DS4_ATTN_OL: a single conversation's window, one GPU, the hc mixes not on st2 - its KV / indexer
+        // chain beside the q side's GEMVs, the same kernels the same bits, joined before the sparse attention)
+        static const bool attn_ol_on = [] {
+            const char* v = std::getenv("MAYA_DS4_ATTN_OL");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        const bool ol = attn_ol_on && wp.nrow == 0 && !ma && !l.mtp && NHL > 0 && nm == 1 && !wp.par && !hs &&
+                        T <= kWin && d.st2 != nullptr;   // (DS4_HELPER's work is its own GPU's stream and host
+                                                          // queues, beside these streams: it may run beside this)
         prof_mark(d, 0);
         // Engram
         if (l.eg >= 0) {
@@ -24142,6 +24284,7 @@ struct Model::Impl {
             const int nj = attn_in_jobs(l, d.x, d.qr, d.kvr, d.ckr, d.cgr, T, j);
             if (!mv_n(d, j, nj, err, fuse && hc_q8 ? &xq8 : nullptr)) return false;
         }
+        if (ol) CK(cudaEventRecord(d.ol_go, s));   // (MAYA_DS4_ATTN_OL: the attention's inputs done, st2 may start)
         Finish fq;
         fq.w = l.q_norm;
         fq.eps = g.eps;
@@ -24157,6 +24300,7 @@ struct Model::Impl {
             qrp.rows = T;
         }
         finish(d.qr, T, g.q_lora, g.q_lora, fq, s);
+        if (ol) CK(cudaEventRecord(d.ol_q, s));   // (MAYA_DS4_ATTN_OL: q's norm done, the indexer's i_wq_b may read)
         if (NHL > 0) {
             x3::MvJob jb = job(l.wq_b, d.qr, d.q, T, g.q_lora, HQ);
             if (!mv_n(d, &jb, 1, err, qr8 ? &qrp : nullptr)) return false;
@@ -24170,6 +24314,7 @@ struct Model::Impl {
                     d.q_fin = fr;
                     d.q_fin_n = T * NHL;
                     d.q_fin_on = true;
+                    if (ol) CK(cudaEventRecord(d.ol_q, s));   // (re-record: the rotation reads wq_b's output)
                 } else
                     finish(d.q, T * NHL, HD, HD, fr, s);
             } else if (ma) {   // (DS4_MULTI_ATTN: every row by its own position, one launch)
@@ -24186,7 +24331,16 @@ struct Model::Impl {
                 }
         }
         if (wp.nrow == 0) {
-            if (!attn_core(l, mi, d, p0, T, 0, wp, attn_bound(l), err)) return false;
+            if (ol) {   // (MAYA_DS4_ATTN_OL: the KV / indexer chain on st2 beside the q side's GEMVs above)
+                int nsel[kWin];
+                const void* ckv = nullptr;
+                int ckv_fmt = kKvFp4;
+                CK(cudaStreamWaitEvent(d.st2, d.ol_go, 0));
+                if (!attn_kv(l, mi, d, p0, T, wp, attn_bound(l), err, 0, nsel, ckv, ckv_fmt, d.ol_q)) return false;
+                CK(cudaEventRecord(d.ol_done, d.st2));
+                CK(cudaStreamWaitEvent(s, d.ol_done, 0));
+                if (!attn_out(l, d, p0, T, wp, attn_bound(l), nsel, ckv, ckv_fmt, err)) return false;
+            } else if (!attn_core(l, mi, d, p0, T, 0, wp, attn_bound(l), err)) return false;
         } else if (ma) {   // (DS4_MULTI_ATTN: the rows' attention in one launch a step)
             if (!attn_multi(L0, mi, d.mplan, wp, err)) return false;
             if (!multi_put(l, mi, d, wp, err)) return false;
@@ -24210,7 +24364,7 @@ struct Model::Impl {
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         bool ap = false;   // (DS4_AR_POST: hc_post done in the all-reduce)
         if (nm > 1) {
-            if (ar_post && !hs && (d.abl_r == nullptr || abl_on.empty())) {
+            if (ar_post && !hs && !ablate_active(d, T, wp)) {
                 HcPost hp;
                 hp.res = d.h;
                 hp.post = d.a_post;
@@ -24286,6 +24440,7 @@ struct Model::Impl {
                 rp.k = l.k_exp;
                 rp.route_scale = g.route_scale;
                 rp.vram = rh_vtab(l);
+                rp.prior = prior_for(l);
                 rp.x = d.x;
                 rp.dim = D;
                 rp.idx = d.ridx;
@@ -24332,7 +24487,8 @@ struct Model::Impl {
                 route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, rh_vtab(l), d.x, D, d.ridx, d.rw,
                               d.plan_ptr, lead ? preq : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl,
                               na[0], na[1], lead && self_answer ? resps + slot : nullptr, d.cpu_any,
-                              lane_done, mi == 0 && sq == 0 && host_free(l) ? dev_count(d, l.il) : nullptr);
+                              lane_done, mi == 0 && sq == 0 && host_free(l) ? dev_count(d, l.il) : nullptr,
+                              prior_for(l));
             }
             if (rh_lead && lead && !rh_req_out(slot, T, s, err)) return false;
             {
@@ -24483,7 +24639,7 @@ struct Model::Impl {
             }
             // (DS4_LATE_POST: the add and hc_post in one launch - no hc_side, no ablation)
             bool lp = false;
-            if (late && late_post_on && !hs && (d.abl_r == nullptr || abl_on.empty())) {
+            if (late && late_post_on && !hs && !ablate_active(d, T, wp)) {
                 HcPost hp;
                 hp.res = d.h;
                 hp.post = d.f_post;
@@ -24790,7 +24946,10 @@ struct Model::Impl {
         logits_all = false;
         const double tl = now_ms();
         spec_win = spec;
-        ok = par ? forward_par(0, T, err) : forward_serial(0, T, err);
+        {
+            PriorScope ps(prior_now, route_prior);   // (a multi step's rows are decoded tokens or verify windows)
+            ok = par ? forward_par(0, T, err) : forward_serial(0, T, err);
+        }
         spec_win = false;
         st.layer_ms += now_ms() - tl;
         if (spec) st.verify_ms += now_ms() - tl;
