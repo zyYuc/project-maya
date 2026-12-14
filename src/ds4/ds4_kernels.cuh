@@ -223,6 +223,15 @@ struct Rows {
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
                  int kfmt = kKvFp4p, bool tc = true);
+/// index_score over the rows of several conversations: the keys a row each (k_row[t], that conversation's own
+/// array; every row's when null), otherwise index_score's - the multi window's per-run chains one launch, each
+/// row's picks the per-run call's, bit for bit.  The tensor cores' kernel takes one base only: false when it is
+/// on (index_rows_ok tells beforehand), the caller its per-run calls
+bool index_score_rows(const float* q, const float* w, const void* const* k_row, int heads, int hd, int T, int n,
+                      const int* cand, int cand_stride, int blk, const Rows& lim, float* out, long long out_stride,
+                      cudaStream_t s, int kfmt = kKvFp4p);
+/// whether index_score_rows serves this device now (the tensor cores' kernel off): false, its caller falls back
+bool index_rows_ok();
 /// The top r.k[t] of vals[t][0, r.n[t]) (row t at vals + t * stride): their positions (with candidates
 /// cand[t][i / blk] * blk + i % blk) into out[t][0, k) - those above the k-th value, then of the values equal to it the
 /// first, each run in position order (the same every run).  r.k[t] >= r.n[t] takes them all.
@@ -604,6 +613,10 @@ bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, uns
 void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s);
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
 constexpr int kPeerArBlocks = 64, kPeerArFlagStride = 32;
+// The piece ring (DS4_HIP_PEER_AR=piece, and where two full rows do not fit): floats a peer slot holds - 1 MiB - so a
+// chunk's row is reduced in pieces of at most this many floats and the pool is 2 MiB a rank whatever the chunk, where
+// two full rows are 168 MiB at a 4096-token chunk and 336 MiB at 8192
+constexpr int kPeerPiece = 1 << 18;
 // Optional diagnostic written only by the first block to set the timeout bit.
 struct PeerArFailure {
     unsigned captured = 0, sequence = 0, observed = 0, block = 0, n4 = 0, rank = 0;
@@ -611,6 +624,7 @@ struct PeerArFailure {
 };
 /// Experimental exact two-rank push/reduce. All payload/flag buffers are fine-grained device memory,
 /// and both devices must have peer access enabled. Each rank owns two `stride`-float receive slots
+/// (a call reduces at most `stride` floats: a longer row goes in pieces, each its own call)
 /// and 2*kPeerArBlocks*kPeerArFlagStride flags; `peer_*` points to the other rank's allocations.
 /// Calls on each rank's single stream must have matching shapes/sequence, with no skipped calls.
 /// Initialize all flags to first_seq-1. Sequence wraps modulo2^32, with live distances below2^31.
