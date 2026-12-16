@@ -4220,7 +4220,21 @@ struct Model::Impl {
 #endif
                     );
             }
-            if (!x3::prepare(d.st) || (pk.gguf && !gg::prepare(d.st))) {
+            bool need_gg = pk.gguf;
+            if (!need_gg) {
+                for (const auto& kv : pk.t) {
+                    const std::string& n = kv.first;
+                    const Tensor& t = kv.second;
+                    if (t.shape.size() == 2 &&
+                        (t.dtype == "Q8_0" || t.dtype == "BF16" || t.dtype == "F16" || gg_type_of(t.dtype) > 0) &&
+                        (n.find(".attn.") != std::string::npos || n.find(".ffn.shared") != std::string::npos ||
+                         n.find(".engram.wkv") != std::string::npos)) {
+                        need_gg = true;
+                        break;
+                    }
+                }
+            }
+            if (!x3::prepare(d.st) || (need_gg && !gg::prepare(d.st))) {
                 err = "exl3 scratch on CUDA" + std::to_string(d.id);
                 return false;
             }
@@ -19963,11 +19977,18 @@ struct Model::Impl {
                      n_bad ? " - a copy FAILED" : "");
     }
 
-    // a GGUF's matrices (BF16 / MXFP4) to its own kernels, EXL3 ones to x3's
+    // a GGUF's matrices (BF16 / MXFP4) to its own kernels, EXL3 ones to x3's (split mixed batches cleanly)
     static bool mv_any(const x3::MvJob* j, int n, cudaStream_t s, const gg::PreQ8* pre = nullptr) {
-        bool g = false;
-        for (int i = 0; i < n; ++i) g = g || j[i].m->fmt != 0;
-        return g ? (pre != nullptr ? gg::mv(j, n, s, pre) : gg::mv(j, n, s)) : x3::mv(j, n, s);
+        if (n <= 0 || n > x3::kMaxMvJobs) return false;
+        x3::MvJob ex[x3::kMaxMvJobs], gx[x3::kMaxMvJobs];
+        int ne = 0, ng = 0;
+        for (int i = 0; i < n; ++i) {
+            if (j[i].m->fmt != 0) gx[ng++] = j[i];
+            else ex[ne++] = j[i];
+        }
+        if (ne > 0 && !x3::mv(ex, ne, s)) return false;
+        if (ng > 0 && !(pre != nullptr ? gg::mv(gx, ng, s, pre) : gg::mv(gx, ng, s))) return false;
+        return true;
     }
     bool mv(Dev& d, std::initializer_list<x3::MvJob> jobs, std::string& err) {
         x3::MvJob j[x3::kMaxMvJobs];
