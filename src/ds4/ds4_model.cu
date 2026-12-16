@@ -4220,7 +4220,7 @@ struct Model::Impl {
 #endif
                     );
             }
-            if (!x3::prepare(d.st) || (pk.gguf && !gg::prepare(d.st))) {
+            if (!x3::prepare(d.st) || ((pk.gguf || g.n_mtp > 0) && !gg::prepare(d.st))) {
                 err = "exl3 scratch on CUDA" + std::to_string(d.id);
                 return false;
             }
@@ -10896,13 +10896,16 @@ struct Model::Impl {
             int layer, e;
         };
         std::vector<Job> jobs;
-        for (const Layer& l : L)
+        for (const Layer& l : L) {
+            if (l.lay.fmt == gg::kFmtMXFP4) continue;
             for (int e = 0; e < l.n_exp; ++e)
                 if (!file_experts || l.slot[(size_t) e] >= 0 || helper_owned(l, e)) jobs.push_back({l.il, e});
+        }
         uint64_t warm = 0;
         if (file_experts) {
             std::vector<std::pair<double, Job>> cand;
             for (const Layer& l : L) {
+                if (l.lay.fmt == gg::kFmtMXFP4) continue;
                 const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
                 double sum = 0;
                 for (int e = 0; e < l.n_exp; ++e) sum += p[e];
@@ -11068,6 +11071,73 @@ struct Model::Impl {
         if (file_experts)
             std::fprintf(stderr, "ds4: experts loaded in %.1f s (%.1f GB of the CPU lane's read ahead)\n",
                          (now_ms() - t0) / 1000.0, warm / 1e9);
+        // Mixed-format layers (e.g. EXL3 trunk + GGML/IQ2_XXS DSpark drafter): load their VRAM/helper experts via read_mx
+        struct MxJob { int layer, e; bool help; };
+        std::vector<MxJob> mx_jobs;
+        size_t mx_maxb = 0;
+        for (const Layer& l : L) {
+            if (l.lay.fmt != gg::kFmtMXFP4) continue;
+            mx_maxb = std::max(mx_maxb, l.blob);
+            for (int e = 0; e < l.n_exp; ++e)
+                if (l.slot[(size_t) e] >= 0 || helper_owned(l, e))
+                    mx_jobs.push_back({l.il, e, l.slot[(size_t) e] < 0});
+        }
+        if (!mx_jobs.empty()) {
+            std::sort(mx_jobs.begin(), mx_jobs.end(), [&](const MxJob& a, const MxJob& b) {
+                const Layer &la = L[(size_t) a.layer], &lb = L[(size_t) b.layer];
+                if (la.mx_file[0] != lb.mx_file[0]) return la.mx_file[0] < lb.mx_file[0];
+                return la.mx_off[0] + (uint64_t) a.e * la.mx_stride[0] < lb.mx_off[0] + (uint64_t) b.e * lb.mx_stride[0];
+            });
+            std::atomic<size_t> mnext{0};
+            std::atomic<bool> mfail{false};
+            std::mutex memu;
+            std::string mferr;
+            std::vector<std::thread> mth;
+            const int mnth = std::min<int>(nth, (int) mx_jobs.size());
+            for (int t = 0; t < mnth; ++t)
+                mth.emplace_back([&] {
+                    uint8_t *stage = nullptr, *stage2 = nullptr;
+                    cudaHostAlloc((void**) &stage, mx_maxb, cudaHostAllocPortable);
+                    cudaHostAlloc((void**) &stage2, mx_maxb, cudaHostAllocPortable);
+                    for (;;) {
+                        const size_t i = mnext.fetch_add(1);
+                        if (i >= mx_jobs.size() || mfail.load()) break;
+                        const Layer& l = L[(size_t) mx_jobs[i].layer];
+                        const int e = mx_jobs[i].e;
+                        std::string why;
+                        bool ok = stage != nullptr && stage2 != nullptr;
+                        if (!ok) why = "pinned staging alloc failed";
+                        if (ok && !(ok = read_mx(l, e, stage))) why = "read_mx failed";
+                        if (ok && mx_jobs[i].help) {
+                            const cudaError_t ce = cudaSetDevice(helper_id) == cudaSuccess
+                                ? cudaMemcpy(l.helper[(size_t) e], stage, l.blob, cudaMemcpyHostToDevice) : cudaGetLastError();
+                            if (!(ok = ce == cudaSuccess)) why = std::string("helper copy: ") + cudaGetErrorString(ce);
+                        }
+                        for (int m = 0; m < l.nm && ok && !mx_jobs[i].help; ++m) {
+                            const Layer& x = member(l, m);
+                            cudaSetDevice(devs[(size_t) x.dev].id);
+                            if (l.nm > 1) blob_to_half(l, stage, m, stage2);
+                            const cudaError_t ce = cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), l.nm > 1 ? stage2 : stage,
+                                                              unit(x), cudaMemcpyHostToDevice);
+                            if (!(ok = ce == cudaSuccess)) why = std::string("VRAM copy: ") + cudaGetErrorString(ce);
+                        }
+                        if (!ok) {
+                            std::lock_guard<std::mutex> lk(memu);
+                            mferr = "loading mixed mx layer " + std::to_string(l.il) + " expert " + std::to_string(e) + ": " + why;
+                            mfail.store(true);
+                            break;
+                        }
+                    }
+                    if (stage) cudaFreeHost(stage);
+                    if (stage2) cudaFreeHost(stage2);
+                });
+            for (auto& t : mth) t.join();
+            if (mfail.load()) {
+                err = mferr;
+                return false;
+            }
+            std::fprintf(stderr, "ds4: loaded %zu mixed-format (GGML/MXFP4) drafter experts\n", mx_jobs.size());
+        }
         return true;
     }
 
