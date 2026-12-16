@@ -696,6 +696,41 @@ def plain_spans_for_prompt(prompt: str) -> list[tuple[int, int]]:
     return plain
 
 
+def deepseek_image_tags(literals: dict[str, str]) -> dict[str, str]:
+    """{IMAGE_PLACEHOLDER: its mark} for DeepSeek-V4.1-1214 render_ids (the tokenizer's own mark when it has one)."""
+    from serve.ds41_encoding import IMAGE_PLACEHOLDER
+    return {IMAGE_PLACEHOLDER: (literals or {}).get(IMAGE_PLACEHOLDER) or chr(LITERAL_MARK0 - 1)}
+
+
+def unmark_prompt(prompt, tags: dict[str, str]):
+    """unmark_literals for a DeepSeek-V4.1-1214 `_Prompt`: the marks turned back into their literals' text and its
+    special_spans moved by what each literal adds.  The marks came from the messages' text, never from a template
+    control token, so each restored literal lies outside every span: plain_spans_for_prompt keeps it ordinary text."""
+    marks = {v: k for k, v in tags.items()}
+    spans = getattr(prompt, "special_spans", None)
+    if not marks or spans is None:
+        return prompt
+    found = [(m.start(), marks[m.group(0)])
+             for m in re.finditer("[" + "".join(map(re.escape, marks)) + "]", prompt)]
+    if not found:
+        return prompt
+    import bisect
+    from serve.ds41_encoding import _Prompt
+    out, pos, starts, grow = [], 0, [], [0]
+    for at, tag in found:
+        out.append(prompt[pos:at])
+        out.append(tag)
+        pos = at + 1
+        starts.append(at)
+        grow.append(grow[-1] + len(tag) - 1)
+    out.append(prompt[pos:])
+
+    def move(x: int) -> int:
+        return x + grow[bisect.bisect_left(starts, x)]
+
+    return _Prompt("".join(out), tuple((move(a), move(b)) for a, b in spans))
+
+
 def _late_system_to_user(messages: list[dict]) -> list[dict]:
     """The chat template takes a system message only at the start ("System message must be at the beginning").
     Clients also send them mid-conversation - Claude Code's hook context as {"role": "system"} after the first user
