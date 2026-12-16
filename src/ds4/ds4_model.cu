@@ -9296,7 +9296,7 @@ struct Model::Impl {
             // a layer with experts on both sides keeps one VRAM slot free for the cache's swaps
             apply_slots(std::min(l.n_vram, l.n_exp), tail_cap);
             // (DS4_EXL3_LEND: the tail the cache's slots alone - an expert placed there has no copy in RAM to stream from)
-            if ((l.rc_n == 0 || l.n_main < l.rc_base) && l.n_main < l.n_slots && is_x3_lend) {
+            if (!file_experts && (l.rc_n == 0 || l.n_main < l.rc_base) && l.n_main < l.n_slots && is_x3_lend) {
                 err = "DS4_EXL3_LEND: layer " + std::to_string(l.il) + " keeps " + std::to_string(l.rc_n) +
                       " recent slots, its tail " + std::to_string(l.n_slots - l.n_main) +
                       " - fewer VRAM experts a layer than the lend needs (a smaller --prefill-chunk, or DS4_EXL3_LEND=0)";
