@@ -9467,6 +9467,11 @@ struct Model::Impl {
             }
             l.hh.assign((size_t) l.n_exp, {nullptr, nullptr, nullptr, nullptr});
             if (l.lay.fmt == gg::kFmtMXFP4) {   // a GGUF's: read in place from the file's mapping
+                for (int r = 0; r < 3; ++r)
+                    if (pk.map(l.mx_file[r]) == nullptr) {
+                        err = "mapping " + pk.files[(size_t) l.mx_file[r]] + " failed";
+                        return false;
+                    }
                 for (int e = 0; e < l.n_exp; ++e)
                     if (l.slot[(size_t) e] < 0) l.host[(size_t) e] = (uint8_t*) mx_mat(l, e, 0);
             } else if (file_experts) {   // every expert's file mapped (the cache's swaps hand VRAM experts back to the files)
