@@ -25229,14 +25229,16 @@ struct Model::Impl {
                 cudaEventDestroy(ev);
                 return false;
             }
-            if (wait_expired(now_ms() - t0, secs)) {
+            const double el = now_ms() - t0;
+            if (wait_expired(el, secs)) {
                 err = std::string(what) + " did not complete within " + std::to_string(secs) +
                       " s - a GPU completion never arrived";
                 wait_wedged.store(true, std::memory_order_relaxed);
                 cudaEventDestroy(ev);
                 return false;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if (el < 100.0) std::this_thread::sleep_for(std::chrono::microseconds(100));
+            else std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         cudaEventDestroy(ev);
         return true;
@@ -25254,13 +25256,15 @@ struct Model::Impl {
                 (void) cudaGetLastError();
                 return false;
             }
-            if (wait_expired(now_ms() - t0, secs)) {
+            const double el = now_ms() - t0;
+            if (wait_expired(el, secs)) {
                 err = std::string(what) + " did not complete within " + std::to_string(secs) +
                       " s - a GPU completion never arrived";
                 wait_wedged.store(true, std::memory_order_relaxed);
                 return false;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if (el < 100.0) std::this_thread::sleep_for(std::chrono::microseconds(100));
+            else std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }
 
