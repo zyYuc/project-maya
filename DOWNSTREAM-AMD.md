@@ -29,3 +29,9 @@ Prefill median 1357.6 -> 1379.5 tok/s (+1.6 %; 2K +10.7 %, 5K +2.6 %, 8K +3.9 %,
 Decode median 62.63 -> 61.12 tok/s (-2.4 %, 128-token outputs, round means lower in both rounds: open item).
 Adopted as main by the owner's decision; every later change must beat this baseline.
 Build: `tools/amd/build-hip.sh [jobs]`.
+
+## 2026-12-17 restored #1194 DS4_ATTN_WIN_MMA (83c516a4)
+Stripping #1194 when building main was the source of v1.2.21's decode regression: prod server.json sets DS4_ATTN_WIN_MMA=1 / DS4_ATTN_WIN_SPLIT=8, but main didn't recognise it, so verify-window attention fell back to the plain kernel.
+DS4_PROF 20K: attention core 8.50 -> 6.18 ms/window (v1.2.19: 5.97). Measured decode 20K+60K: 56.23 -> 60.67 tok/s (+7.9%), prefill unchanged.
+Ruled out: DS4_KV_ONE, DS4_FIN_FOLD, #1743 (reverting each changed nothing); upstream's DS4_ATTN_WMMA_DEC=1 is worse (core 10.11).
+Data: aimax /home/zyyu/experiments/ab-20261217-decode/results/{q1743,qdec,qwin,confirm}.md
