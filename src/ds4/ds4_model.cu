@@ -27225,7 +27225,9 @@ struct Model::Impl {
         const bool wmma_ok = attn_wmma_dec > 0 && ckv_fmt == kKvFp4 &&
                              (attn_wmma_dec >= 16 ? (T >= 2 && max_nsel >= attn_wmma_dec)
                                                   : T >= (attn_wmma_dec >= 2 ? 1 : 2));
-        const int sp_mode = wmma_ok ? kAttnWmma : 0;
+        static const int win_mma = [] { const char* e = ds4_env("DS4_ATTN_WIN_MMA"); return e ? std::atoi(e) : 0; }();   // (#1194 port: verify windows' sparse attention on split-K WMMA, T >= it)
+        const bool win_ok = win_mma > 0 && T >= win_mma && ckv_fmt == kKvFp4 && NHL % 16 == 0;
+        const int sp_mode = (wmma_ok || win_ok) ? kAttnWmma : 0;
         sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
                     1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, sp_mode, &d.attn_scr);
         Finish fo;
@@ -27313,7 +27315,9 @@ struct Model::Impl {
             const bool wmma_ok = attn_wmma_dec > 0 && ckv_fmt == kKvFp4 &&
                                  (attn_wmma_dec >= 16 ? (T >= 2 && max_nsel >= attn_wmma_dec)
                                                       : T >= (attn_wmma_dec >= 2 ? 1 : 2));
-            const int sp_mode = wmma_ok ? kAttnWmma : 0;
+            static const int win_mma = [] { const char* e = ds4_env("DS4_ATTN_WIN_MMA"); return e ? std::atoi(e) : 0; }();   // (#1194 port: verify windows' sparse attention on split-K WMMA, T >= it)
+            const bool win_ok = win_mma > 0 && T >= win_mma && ckv_fmt == kKvFp4 && NHL % 16 == 0;
+            const int sp_mode = (wmma_ok || win_ok) ? kAttnWmma : 0;
             sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
                         1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, sp_mode, &d.attn_scr, fin_fold ? &fo : nullptr, &fd);
             if (!fd) finish(o_r, T * NHL, HD, HD, fo, s);

@@ -2748,7 +2748,7 @@ __device__ __forceinline__ uint16_t f2bf_rn(float x) {   // (round to nearest ev
 // group's arithmetic the G = 1 kernel's, operation for operation, on the same tile (the same bits).  PAD (gfx11): the
 // tile's rows PAD values apart beyond 512 and the probabilities' rows 4 apart beyond 16, so the dots' 16-byte reads
 // and the weighted sums' reads of 16 heads' probabilities fall on distinct banks (the same values: the same bits)
-template <int G, int PAD = 0, bool SingleBF16 = false, bool FuseOut = false>
+template <int G, int PAD = 0, bool SingleBF16 = false, bool FuseOut = false, bool kSplit = false>
 __global__ void __launch_bounds__(kThreads * G) sparse_attn_wmma_kernel(const float* __restrict__ q,
                                                                         const uint16_t* __restrict__ win,
                                                                         const uint8_t* __restrict__ ckv,
@@ -2821,7 +2821,15 @@ __global__ void __launch_bounds__(kThreads * G) sparse_attn_wmma_kernel(const fl
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) acc[nt] = ds4_f8{};
     const int sr = lt >> 4, part = lt & 15;   // the staging: a thread's row and 32 values (G > 1: 32 / G of them)
+    static_assert(!kSplit || G == 1, "kSplit WMMA kernel uses G = 1");
     const int total = n_win + n_sel;
+    int row_lo = 0, row_hi = total;
+    if constexpr (kSplit) {
+        const int tiles = (total + R - 1) / R;
+        const int tpb = (tiles + (int) gridDim.z - 1) / (int) gridDim.z;
+        row_lo = (int) blockIdx.z * tpb * R;
+        row_hi = min(total, row_lo + tpb * R);
+    }
     // G > 1: a thread's uint4s k = g * KQ .. + KQ of its row part, their bytes loaded a tile ahead (a window row's
     // values, or a packed row's code bytes in .x and scale byte in .y; nk: 0 past the rows - zeros -, 1 window, 2 packed)
     constexpr int KQ = 4 / G;
@@ -2849,8 +2857,8 @@ __global__ void __launch_bounds__(kThreads * G) sparse_attn_wmma_kernel(const fl
         else __syncthreads();
     };
     if constexpr (G > 1) fetch(0);
-    for (int t0 = 0; t0 < total; t0 += R) {
-        const int n = min(R, total - t0);
+    for (int t0 = row_lo; t0 < row_hi; t0 += R) {
+        const int n = min(R, row_hi - t0);
         if constexpr (G > 1) {   // this tile from the registers (its readers before: done at the loop's last barrier)
             uint4* dst = (uint4*) (tile + sr * DS + part * 32);
 #pragma unroll
@@ -2940,7 +2948,22 @@ __global__ void __launch_bounds__(kThreads * G) sparse_attn_wmma_kernel(const fl
         }
         sync();
     }
-    if constexpr (FuseOut) {
+    if constexpr (kSplit) {
+        const int S = (int) gridDim.z, z = (int) blockIdx.z;
+        if (lt < R) {
+            float* pv = out + (((size_t) t * heads + hb + lt) * (size_t) S + z) * (size_t) (d + 2);
+            pv[0] = m_run[lt];
+            pv[1] = den[lt];
+        }
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int h = attn_wmma_row(i, hi);
+                float* pv = out + (((size_t) t * heads + hb + h) * (size_t) S + z) * (size_t) (d + 2);
+                pv[2 + wp * 64 + nt * 16 + m16] = acc[nt][i];
+            }
+    } else if constexpr (FuseOut) {
         const int r0 = d - fin_rd;
         const int pos = fin_pos + t;
         const long long hpg = fin_og > 0 ? heads / fin_og : 0;
@@ -6175,9 +6198,25 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
                    sink, heads, d, scale, out, Finish());
         return;
     }
-    if (heads_per_block == kAttnWmma) {   // (a prompt chunk: the matrix cores where there are, else as 0)
+    if (heads_per_block == kAttnWmma) {   // (a prompt chunk or DS4_ATTN_WIN_MMA window: matrix cores where available)
         static_assert(kThreads == 256, "the WMMA kernel's softmax: a thread a (head, row) of 16 x 16");
         if (attn_wmma_now() && heads % 16 == 0) {
+            if (T <= kAttnScratchT) {
+                static const int win_split = [] {
+                    const char* e = std::getenv("MAYA_DS4_ATTN_WIN_SPLIT"); if (!e) e = std::getenv("DS4_ATTN_WIN_SPLIT");
+                    return e ? std::atoi(e) : 8;
+                }();
+                if (win_split >= 2) {
+                    if (float* part = attn_split_part((size_t) T * heads * (size_t) win_split * (size_t) (d + 2))) {
+                        pdl_launch(sparse_attn_wmma_kernel<1, 8, false, false, true>, dim3(heads / 16, T, win_split), kThreads, 0, s,
+                                   q, win, (const uint8_t*) ckv, sel, sel_stride, a, sink, heads, scale, part,
+                                   (const uint16_t*) nullptr, (uint16_t*) nullptr, 0, 0, (const float*) nullptr, 0);
+                        pdl_launch(sparse_attn_merge_kernel, dim3(heads, T), kThreads, 0, s, part, win_split, sink, heads, d,
+                                   out);
+                        return;
+                    }
+                }
+            }
             const int mode = attn_wmma_mode(heads, T);
             static const bool single_bf16 = kern_prompt_fast("DS4_ATTN_BF16");
             const bool use_sbf16 = single_bf16 && T >= kAttnShareT;
