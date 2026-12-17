@@ -164,8 +164,7 @@ from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, ChatTemplate, Even
                             deepseek_images,
                             effort_kwargs,
                             effort_level, effort_name, literal_tags, mark_literals, media_of, openai_to_messages,
-                            plain_spans_for_prompt, unmark_literals, LiteralMemo, TemplateError,
-                            deepseek_image_tags, unmark_prompt)
+                            plain_spans_for_prompt, unmark_literals, LiteralMemo, TemplateError)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
@@ -3668,14 +3667,7 @@ class Service:
             # DeepSeek-V4.1-Flash-1214: encoding.py returns a _Prompt whose special_spans mark every template control
             # token, genuine image placeholder, and assistant-only grounding marker (<｜ref｜>, <｜box｜>, <｜point｜>,
             # <｜polygon｜>).  Everything outside those spans is tokenized as ordinary literal text.
-            # The pinned encoder rejects '<｜deepseek_image｜>' anywhere in a message's text as a forged image (a 400 for
-            # every later turn once an agent has read a file or a log that holds it).  Marked before the render and
-            # turned back after, it stays that text: the pictures themselves come only from image blocks.
-            tags = deepseek_image_tags(self.literals)
-            messages, tools, changed = mark_literals(messages, tools, tags)
             prompt = self.template.render(messages, tools=tools, **kwargs)
-            if changed:
-                prompt = unmark_prompt(prompt, tags)
             turn_mark("rendered")
             plain = plain_spans_for_prompt(prompt)
             return self.tok.encode(str(prompt) + suffix, parse_special=True, plain=plain)
