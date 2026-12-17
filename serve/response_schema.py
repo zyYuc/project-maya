@@ -117,8 +117,10 @@ class ResponseValidation:
     VALIDATION_SECONDS = 1
     def __init__(self, req):
         text = req.get("text") if req.get("text") is not None else {}
-        if not isinstance(text, dict) or set(text) - {"format"}:
-            raise ValueError("text accepts only format")
+        if not isinstance(text, dict) or set(text) - {"format", "verbosity"}:
+            raise ValueError("text accepts only format and verbosity")
+        if "verbosity" in text and text["verbosity"] is not None and not isinstance(text["verbosity"], str):
+            raise ValueError("text.verbosity must be a string")
         self.format = text.get("format") if text.get("format") is not None else {"type": "text"}
         if not isinstance(self.format, dict):
             raise ValueError("text.format must be an object")
@@ -128,10 +130,12 @@ class ResponseValidation:
             if set(self.format) != {"type"}:
                 raise ValueError("plain text/json_object format accepts only type")
         elif kind == "json_schema":
-            if set(self.format) - {"type", "name", "schema", "strict"} or not isinstance(self.format.get("name"), str) or not self.format["name"]:
+            if set(self.format) - {"type", "name", "schema", "strict", "description"} or not isinstance(self.format.get("name"), str) or not self.format["name"]:
                 raise ValueError("json_schema format requires name and schema")
             if "strict" in self.format and not isinstance(self.format["strict"], bool):
                 raise ValueError("text.format.strict must be a boolean")
+            if "description" in self.format and self.format["description"] is not None and not isinstance(self.format["description"], str):
+                raise ValueError("text.format.description must be a string")
             self.validator = compile_schema(self.format.get("schema"), self.format.get("strict", False))
         else:
             raise ValueError("unsupported text.format.type")

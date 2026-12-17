@@ -529,8 +529,10 @@ struct Words {
     static constexpr int W = 4 * K2, R = (W + 31) / 32;
 };
 
-// the warp's tile of each of a chunk's 8 slices (slice s at tile0 + s sstride)
-template <int K2>
+// the warp's tile of each of a chunk's 8 slices (slice s at tile0 + s sstride).  NT (DS4_EXL3_NT, AMD): the words as
+// nontemporal loads - on gfx11 slc + dlc: L0 / L1 hit-evict, L2 stream and no allocation in the MALL (Infinity
+// Cache) - for weights a decode step reads once; the same words, so the same bits
+template <int K2, bool NT = false>
 __device__ __forceinline__ void load_tiles(const uint32_t* __restrict__ tile0, size_t sstride, int lane,
                                            uint32_t (&w)[8][Words<K2>::R]) {
     constexpr int W = Words<K2>::W, R = Words<K2>::R;
@@ -542,7 +544,9 @@ __device__ __forceinline__ void load_tiles(const uint32_t* __restrict__ tile0, s
 #if defined(MAYA_USE_HIP)
             // (AMD: every lane loads - a lane past the tile's words its last word again, a value no path reads - so no
             //  exec mask around each load and no select after it)
-            w[s][r] = __ldg(tile0 + (size_t) s * sstride + ((W % 32 == 0 || i < W) ? i : W - 1));
+            const uint32_t* p = tile0 + (size_t) s * sstride + ((W % 32 == 0 || i < W) ? i : W - 1);
+            if constexpr (NT) w[s][r] = __builtin_nontemporal_load(p);
+            else w[s][r] = __ldg(p);
 #else
             w[s][r] = (W % 32 == 0 || i < W) ? __ldcs(tile0 + (size_t) s * sstride + i) : 0u;
 #endif
@@ -700,7 +704,7 @@ struct BlockSmem<12, Tokens> {
 // no longer waits for its 8 slices of tile words too; those are needed only by the products after the barrier.
 // The same loads, the same bits
 // (kTag 1: the mixed kernels' own copy - sharing one with them changes how AMD compiles the others' arithmetic)
-template <int K2, int cb, class Input = Xin, int kTag = 0, int Tokens = kTok>
+template <int K2, int cb, class Input = Xin, int kTag = 0, int Tokens = kTok, bool NT = false>
 __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int k0, int k1, const Input& x,
                            const uint16_t* __restrict__ suh, int nc, BlockSmem<K2, Tokens>& sm) {
     constexpr int W = Words<K2>::W, R = Words<K2>::R;
@@ -725,7 +729,7 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
     if constexpr (!kDeferX) {
         if (rot) chunk_load(x, suh, k0, lane, xv, xs4);   // (the input's loads first: block_gemv's note on their order)
     }
-    load_tiles<K2>(tile, sstride, lane, wc);
+    load_tiles<K2, NT>(tile, sstride, lane, wc);
 #if defined(EXL3_TC)
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #else
@@ -755,7 +759,7 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
                 chunk_prefetch(x, suh, nxt, lane);
             }
 #endif
-            load_tiles<K2>(tile + (size_t) (q + 1) * 8 * sstride, sstride, lane, wn);
+            load_tiles<K2, NT>(tile + (size_t) (q + 1) * 8 * sstride, sstride, lane, wn);
         }
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
@@ -927,7 +931,7 @@ struct KBatch {
 // a launch's blocks: its jobs' (output block, input split) pairs, each for all of the job's nc activations at once
 // (block_gemv).  S > 1: the partial sums go to the scratch and the last block of an output block adds them up in split
 // order (deterministic) and runs the epilogue
-template <int K2, int cb, bool Single = false>
+template <int K2, int cb, bool Single = false, bool NT = false>
 __global__ void EXL3_BOUNDS(kMinBlocksMv<K2>) mv_kernel(const KBatch b) {
     __shared__ __align__(16) BlockSmem<K2, Single ? 1 : kTok> sm;
     __shared__ int last;
@@ -947,7 +951,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksMv<K2>) mv_kernel(const KBatch b) {
         if (J.xf != nullptr) x.f = J.xf + warp * J.xf_cs;
         else x.q = (const Q81*) ((const uint8_t*) J.xq + warp * J.xq_cs);
     }
-    EXL3_DECODE_INLINE block_gemv<K2, cb>(J.tr, J.ld, g * 8, k0, k1, x, J.suh, nc, sm);
+    EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Single ? 1 : kTok, NT>(J.tr, J.ld, g * 8, k0, k1, x, J.suh, nc, sm);
     const float* bias = J.bias != nullptr ? J.bias + g * kCols : nullptr;
     if (J.S == 1) {
         if (warp < nc)
@@ -1260,6 +1264,9 @@ struct KWin {
     const int* cpu_flag;
     const float* x;
     size_t x_stride;
+    int x_shift;         // an entry's input row: e >> x_shift (3: a window's e = t * 8 + i; 0: rows, WinArgs::rows)
+    const int* x_row;    // (WinArgs::x_row) given: an entry's input row is x_row[e] instead
+    int tok_rows;        // the most entries a group holds (win_tok's blocks: a window's T; rows: WinArgs::max_rows)
     float* h;            // [T * 8][n_ff]: the gate's values, then the swiglu
     float* u;            // [T * 8][n_ff]: the up's values
     float* part;         // [T * 8][n_embd]
@@ -1278,7 +1285,7 @@ struct KWin {
 
 // grid (n_ff / 128, groups at most, 2): group blockIdx.y's gate (z 0, into h) or up (z 1, into u) for 128 h values of
 // each of its entries, kTok entries a pass; the pair's second block to finish turns them into the clamped swiglu
-template <int K2, int cb, int Tok = kTok>
+template <int K2, int cb, int Tok = kTok, bool NT = false>
 __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_kernel(const KWin a) {
     __shared__ __align__(16) BlockSmem<K2, Tok> sm;
     __shared__ int last;
@@ -1295,9 +1302,12 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_kernel(const KWin a) {
     for (int mm = m0; mm < m1; mm += Tok) {
         const int nc = min(Tok, m1 - mm);
         Xin x;
-        if (warp < nc) x.f = a.x + (size_t) (a.grp_ent[mm + warp] >> 3) * a.x_stride;
+        if (warp < nc) {
+            const int e = a.grp_ent[mm + warp];
+            x.f = a.x + (size_t) (a.x_row != nullptr ? a.x_row[e] : e >> a.x_shift) * a.x_stride;
+        }
 #if defined(EXL3_SEP_DEV)
-        block_gemv<K2, cb, Xin, 0, Tok>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, sp * a.gkr,
+        block_gemv<K2, cb, Xin, 0, Tok, NT>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, sp * a.gkr,
                           min(a.n_embd, (sp + 1) * a.gkr), x, (const uint16_t*) (blob + a.suh[r]), nc, sm);
         if (a.gS > 1)   // (win_gu_red_kernel)
             split_store(sm.out, nc, [&](int c) {
@@ -1305,7 +1315,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_kernel(const KWin a) {
             });
         else if (warp < nc)
 #else
-        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, 0, a.n_embd, x,
+        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok, NT>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, 0, a.n_embd, x,
                                              (const uint16_t*) (blob + a.suh[r]), nc, sm);
         if (warp < nc)
 #endif
@@ -1324,7 +1334,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_kernel(const KWin a) {
 }
 
 // grid (n_embd / 128, groups at most): group blockIdx.y's down rows for 128 outputs of each entry into its part rows
-template <int K2, int cb, int Tok = kTok>
+template <int K2, int cb, int Tok = kTok, bool NT = false>
 __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_down_kernel(const KWin a) {
     __shared__ __align__(16) BlockSmem<K2, Tok> sm;
     const int grp = blockIdx.y, g = blockIdx.x;
@@ -1340,7 +1350,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_down_kernel(const KWin a) {
         Xin x;
         if (warp < nc) x.f = a.h + (size_t) a.grp_ent[mm + warp] * a.n_ff;
 #if defined(EXL3_SEP_DEV)
-        block_gemv<K2, cb, Xin, 0, Tok>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, sp * a.dkr,
+        block_gemv<K2, cb, Xin, 0, Tok, NT>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, sp * a.dkr,
                           min(a.n_ff, (sp + 1) * a.dkr), x, (const uint16_t*) (blob + a.suh[2]), nc, sm);
         if (a.dS > 1)   // (win_down_red_kernel)
             split_store(sm.out, nc, [&](int c) {
@@ -1348,7 +1358,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_down_kernel(const KWin a) {
             });
         else if (warp < nc)
 #else
-        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, 0, a.n_ff, x,
+        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok, NT>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, 0, a.n_ff, x,
                                              (const uint16_t*) (blob + a.suh[2]), nc, sm);
         if (warp < nc)
 #endif
@@ -1534,14 +1544,14 @@ __device__ __forceinline__ float* mix_out(int k2, MixSmem& u) {
 }
 // (the token and the window kernels inline it each their own way: their bits agree because the HIP build fuses
 // multiply-adds only where the source writes them - CMakeLists.txt, -ffp-contract=on for this file)
-template <int cb, class Input>
+template <int cb, class Input, bool NT = false>
 __device__ __forceinline__ void mix_gemv(int k2, const uint32_t* tr, int ld, int tc0, int k0, int k1, const Input& x,
                                          const uint16_t* suh, int nc, MixSmem& u) {
     switch (k2) {
-    case 2: block_gemv<2, cb, Input, 1>(tr, ld, tc0, k0, k1, x, suh, nc, u.k1); break;
-    case 4: block_gemv<4, cb, Input, 1>(tr, ld, tc0, k0, k1, x, suh, nc, u.k2); break;
-    case 6: block_gemv<6, cb, Input, 1>(tr, ld, tc0, k0, k1, x, suh, nc, u.k3); break;
-    default: block_gemv<8, cb, Input, 1>(tr, ld, tc0, k0, k1, x, suh, nc, u.k4); break;
+    case 2: block_gemv<2, cb, Input, 1, kTok, NT>(tr, ld, tc0, k0, k1, x, suh, nc, u.k1); break;
+    case 4: block_gemv<4, cb, Input, 1, kTok, NT>(tr, ld, tc0, k0, k1, x, suh, nc, u.k2); break;
+    case 6: block_gemv<6, cb, Input, 1, kTok, NT>(tr, ld, tc0, k0, k1, x, suh, nc, u.k3); break;
+    default: block_gemv<8, cb, Input, 1, kTok, NT>(tr, ld, tc0, k0, k1, x, suh, nc, u.k4); break;
     }
 }
 
@@ -1610,7 +1620,7 @@ __global__ void EXL3_BOUNDS(2) moe_down_mix_kernel(const KMoe a, const KMix mx) 
 }
 
 // win_gu_kernel / win_down_kernel, each group's expert at its class's K
-template <int cb>
+template <int cb, bool NT = false>
 __global__ void EXL3_BOUNDS(2) win_gu_mix_kernel(const KWin a, const KMix mx) {
     __shared__ __align__(16) MixSmem sm;
     __shared__ int last;
@@ -1625,9 +1635,12 @@ __global__ void EXL3_BOUNDS(2) win_gu_mix_kernel(const KWin a, const KMix mx) {
     for (int mm = m0; mm < m1; mm += kTok) {
         const int nc = min(kTok, m1 - mm);
         Xin x;
-        if (warp < nc) x.f = a.x + (size_t) (a.grp_ent[mm + warp] >> 3) * a.x_stride;
-        mix_gemv<cb>(k2, (const uint32_t*) (blob + mx.tr[c][r]), a.n_ff / 16, g * 8, 0, a.n_embd, x,
-                     (const uint16_t*) (blob + mx.suh[c][r]), nc, sm);
+        if (warp < nc) {
+            const int e = a.grp_ent[mm + warp];
+            x.f = a.x + (size_t) (a.x_row != nullptr ? a.x_row[e] : e >> a.x_shift) * a.x_stride;
+        }
+        mix_gemv<cb, Xin, NT>(k2, (const uint32_t*) (blob + mx.tr[c][r]), a.n_ff / 16, g * 8, 0, a.n_embd, x,
+                              (const uint16_t*) (blob + mx.suh[c][r]), nc, sm);
         if (warp < nc)
             block_out(mix_out(k2, sm) + warp * kCols, (const uint16_t*) (blob + mx.svh[c][r]) + g * kCols,
                       dst + (size_t) a.grp_ent[mm + warp] * a.n_ff + g * kCols);
@@ -1640,7 +1653,7 @@ __global__ void EXL3_BOUNDS(2) win_gu_mix_kernel(const KWin a, const KMix mx) {
             a.h[row] = swiglu(*(volatile const float*) &a.h[row], *(volatile const float*) &a.u[row], a.limit);
         }
 }
-template <int cb>
+template <int cb, bool NT = false>
 __global__ void EXL3_BOUNDS(2) win_down_mix_kernel(const KWin a, const KMix mx) {
     __shared__ __align__(16) MixSmem sm;
     const int grp = blockIdx.y, g = blockIdx.x;
@@ -1654,8 +1667,8 @@ __global__ void EXL3_BOUNDS(2) win_down_mix_kernel(const KWin a, const KMix mx) 
         const int nc = min(kTok, m1 - mm);
         Xin x;
         if (warp < nc) x.f = a.h + (size_t) a.grp_ent[mm + warp] * a.n_ff;
-        mix_gemv<cb>(k2, (const uint32_t*) (blob + mx.tr[c][2]), a.n_embd / 16, g * 8, 0, a.n_ff, x,
-                     (const uint16_t*) (blob + mx.suh[c][2]), nc, sm);
+        mix_gemv<cb, Xin, NT>(k2, (const uint32_t*) (blob + mx.tr[c][2]), a.n_embd / 16, g * 8, 0, a.n_ff, x,
+                              (const uint16_t*) (blob + mx.suh[c][2]), nc, sm);
         if (warp < nc)
             block_out(mix_out(k2, sm) + warp * kCols, (const uint16_t*) (blob + mx.svh[c][2]) + g * kCols,
                       a.part + (size_t) a.grp_ent[mm + warp] * a.n_embd + g * kCols);
@@ -3249,6 +3262,26 @@ bool dispatch(int K2, int cb, A&&... args) {
 #undef EXL3_CASE
 }
 
+#if defined(MAYA_USE_HIP)
+// DS4_EXL3_NT<dev>, else DS4_EXL3_NT (opt-in, AMD): which decode kernels of the current device read their weight tiles
+// as nontemporal loads (load_tiles' NT) - 1 the expert windows (win_gu / win_down, their mixed forms; a window whose
+// groups take more than one pass of kTok entries reads its tiles again and keeps the cached loads), 2 the dense GEMVs
+// (mv_kernel); 3 both.  Off (0) by default
+static int exl3_nt() {
+    thread_local int known[64] = {};   // the mask + 1 once read
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
+    if (known[dev] == 0) {
+        const char* v = std::getenv(("DS4_EXL3_NT" + std::to_string(dev)).c_str());
+        if (v == nullptr) v = std::getenv("DS4_EXL3_NT");
+        known[dev] = 1 + (v != nullptr ? (std::atoi(v) & 3) : 0);
+    }
+    return known[dev] - 1;
+}
+static bool exl3_nt_win(const KWin& a) { return (exl3_nt() & 1) != 0 && a.tok_rows <= kTok; }
+#endif
+
+
 #if !defined(MAYA_USE_HIP)
 // K = 6 (W = 48 words: w0_reg in lanes 0..31, w1_reg in lanes 0..15): exact frag8_int<6> windows via warp shuffle, no stage smem
 __device__ __forceinline__ void k12_v2_states6_shfl(uint32_t w0_reg, uint32_t w1_reg, int lane, uint32_t (&s)[8]) {
@@ -3459,7 +3492,10 @@ template <int K2, int cb> struct RunMv {
         static const bool enabled = [] { const char* v = std::getenv("DS4_EXL3_MV1"); return !v || std::atoi(v) != 0; }();
         bool single = enabled;
         for (int i = 0; i < b.n && single; ++i) single = b.j[i].nc == 1;
+        const bool nt = (exl3_nt() & 2) != 0;
+        if (single && nt) { mv_kernel<K2, cb, true, true><<<blocks, kThreads, 0, s>>>(b); return; }
         if (single) { mv_kernel<K2, cb, true><<<blocks, kThreads, 0, s>>>(b); return; }
+        if (nt) { mv_kernel<K2, cb, false, true><<<blocks, kThreads, 0, s>>>(b); return; }
 #endif
 #if !defined(MAYA_USE_HIP)
         if constexpr (K2 == 12 && cb == 2) {
@@ -3511,11 +3547,17 @@ template <int K2, int cb, class F> void win_tok(int T, F&& f) {
 }
 template <int K2, int cb> struct RunWin {
     static void run(const KWin& a, int groups, cudaStream_t s) {
-        win_tok<K2, cb>(a.T, [&](auto tk) {
+        win_tok<K2, cb>(a.tok_rows, [&](auto tk) {
 #if defined(EXL3_SEP_DEV)
             const dim3 grid((unsigned) (a.n_ff / kCols), (unsigned) groups, 2u * EXL3_XS(a.gS));
 #else
             const dim3 grid((unsigned) (a.n_ff / kCols), 2u, (unsigned) groups);
+#endif
+#if defined(MAYA_USE_HIP)
+            if (exl3_nt_win(a)) {
+                win_gu_kernel<K2, cb, decltype(tk)::value, true><<<grid, kThreads, 0, s>>>(a);
+                return;
+            }
 #endif
             win_gu_kernel<K2, cb, decltype(tk)::value><<<grid, kThreads, 0, s>>>(a);
         });
@@ -3525,9 +3567,15 @@ template <int K2, int cb> struct RunWin {
 };
 template <int K2, int cb> struct RunWinDown {
     static void run(const KWin& a, int groups, cudaStream_t s) {
-        win_tok<K2, cb>(a.T, [&](auto tk) {
-            win_down_kernel<K2, cb, decltype(tk)::value>
-                <<<dim3((unsigned) (a.n_embd / kCols), (unsigned) groups, EXL3_XS((unsigned) a.dS)), kThreads, 0, s>>>(a);
+        win_tok<K2, cb>(a.tok_rows, [&](auto tk) {
+            const dim3 grid((unsigned) (a.n_embd / kCols), (unsigned) groups, EXL3_XS((unsigned) a.dS));
+#if defined(MAYA_USE_HIP)
+            if (exl3_nt_win(a)) {
+                win_down_kernel<K2, cb, decltype(tk)::value, true><<<grid, kThreads, 0, s>>>(a);
+                return;
+            }
+#endif
+            win_down_kernel<K2, cb, decltype(tk)::value><<<grid, kThreads, 0, s>>>(a);
         });
         EXL3_XS_RED(a.dS > 1, win_down_red_kernel, dim3((unsigned) (a.n_embd / kCols), (unsigned) groups), a, s);
     }
@@ -3969,7 +4017,8 @@ static bool xsplit_set(int rows, int n_embd, int n_ff, float* xp, float*& dst, i
     xsplit(n_embd, gS, gkr);
     xsplit(n_ff, dS, dkr);
     dst = xp;
-    if ((size_t) rows * 2 * gS * n_ff > kXPFloats || (size_t) rows * dS * n_embd > kXPFloats) {
+    // (no split - S 1 both: the partials' scratch is neither used nor allocated, whatever the rows)
+    if ((gS > 1 || dS > 1) && ((size_t) rows * 2 * gS * n_ff > kXPFloats || (size_t) rows * dS * n_embd > kXPFloats)) {
         std::fprintf(stderr, "exl3: the experts' input split takes more than its scratch (%d rows)\n", rows);
         return false;
     }
@@ -4093,21 +4142,40 @@ void moe_down(const MoeArgs& a, const float* h, const float* sh_out, float* out,
     launch_check("moe_down");
 }
 
+bool win_rows_covered(const WinArgs& a) {
+    if (!a.rows || a.mix.n > 0 || a.T < 1 || a.k < 1 || a.k > 8 || a.max_groups < 1 || a.n_embd % kCols != 0 ||
+        a.n_ff % kCols != 0 || a.n_embd > kMaxMoeK || a.n_ff > kMaxMoeK || a.lay.k2[0] != a.lay.k2[1] ||
+        kCntGU + (size_t) a.max_groups * (a.n_ff / kCols) > kCounters)
+        return false;
+#if defined(MAYA_USE_HIP)
+    int gS, gkr, dS, dkr;   // (xsplit_set's check, without its message)
+    xsplit(a.n_embd, gS, gkr);
+    xsplit(a.n_ff, dS, dkr);
+    if ((gS > 1 || dS > 1) && ((size_t) a.T * 2 * gS * a.n_ff > kXPFloats || (size_t) a.T * dS * a.n_embd > kXPFloats))
+        return false;
+#endif
+    return true;
+}
+
 bool win_experts(const WinArgs& a, cudaStream_t s) {
-    if (a.mix.n == 0) EXL3_LEGACY_MOE(a, win_experts(a, s));
+    if (a.mix.n == 0 && !a.rows) EXL3_LEGACY_MOE(a, win_experts(a, s));   // (rows: these kernels only)
     if (a.mix.n > 0 && !mixed_ok(a.mix, "win_experts")) return false;
     if (a.T < 1 || a.k < 1 || a.k > 8 || a.n_embd % kCols != 0 || a.n_ff % kCols != 0 || a.n_embd > kMaxMoeK ||
         a.n_ff > kMaxMoeK || (a.mix.n == 0 && a.lay.k2[0] != a.lay.k2[1]) || a.h == nullptr || a.part == nullptr ||
-        a.out == nullptr) {
-        std::fprintf(stderr, "exl3 win_experts: not covered (T %d k %d n_embd %d n_ff %d, gate K %g up K %g)\n", a.T,
-                     a.k, a.n_embd, a.n_ff, a.lay.k2[0] / 2.0, a.lay.k2[1] / 2.0);
+        (!a.rows && a.out == nullptr) || (a.rows && (a.u == nullptr || a.max_groups < 1 || a.mix.n > 0))) {
+        std::fprintf(stderr, "exl3 win_experts: not covered (T %d k %d n_embd %d n_ff %d, gate K %g up K %g%s)\n", a.T,
+                     a.k, a.n_embd, a.n_ff, a.lay.k2[0] / 2.0, a.lay.k2[1] / 2.0, a.rows ? ", rows" : "");
         return false;
     }
     Scratch* sc = scratch(s);
     if (sc == nullptr) return false;
-    const int groups = (a.max_groups > 0 && a.max_groups < a.T * a.k) ? a.max_groups : a.T * a.k;
-    if ((size_t) a.T * 8 * a.n_ff > kUFloats || kCntGU + (size_t) groups * (a.n_ff / kCols) > kCounters) {
-        std::fprintf(stderr, "exl3 win_experts: %d tokens are more than the scratch takes\n", a.T);
+    // Row mode processes one routed expert row per entry. The verify path uses eight picks per token.
+    const int groups = a.rows ? a.max_groups :
+                       (a.max_groups > 0 && a.max_groups < a.T * a.k ? a.max_groups : a.T * a.k);
+    const size_t entries = a.rows ? (size_t) a.T : (size_t) a.T * 8;
+    if ((!a.rows && entries * a.n_ff > kUFloats) || kCntGU + (size_t) groups * (a.n_ff / kCols) > kCounters) {
+        std::fprintf(stderr, "exl3 win_experts: %d %s are more than the scratch takes\n", a.rows ? groups : a.T,
+                     a.rows ? "groups" : "tokens");
         return false;
     }
     KWin w{};
@@ -4122,8 +4190,11 @@ bool win_experts(const WinArgs& a, cudaStream_t s) {
     w.cpu_flag = a.cpu_flag;
     w.x = a.x;
     w.x_stride = a.x_stride;
+    w.x_shift = a.rows ? 0 : 3;
+    w.x_row = a.rows ? a.x_row : nullptr;
+    w.tok_rows = a.rows ? (a.max_rows > 0 ? a.max_rows : kTok) : groups / a.k;   // (a window's: its T)
     w.h = a.h;
-    w.u = sc->u;
+    w.u = a.rows ? a.u : sc->u;
     w.cnt_gu = sc->cnt + kCntGU;
     w.part = a.part;
     w.sh_out = a.sh_out;
@@ -4140,22 +4211,32 @@ bool win_experts(const WinArgs& a, cudaStream_t s) {
     w.n_ff = a.n_ff;
     w.limit = a.limit;
 #if defined(MAYA_USE_HIP)
-    if (!xsplit_set(a.T * 8, a.n_embd, a.n_ff, sc->xp, w.xp, w.gS, w.gkr, w.dS, w.dkr)) return false;
+    if (!xsplit_set((int) entries, a.n_embd, a.n_ff, sc->xp, w.xp, w.gS, w.gkr, w.dS, w.dkr)) return false;
 #endif
     if (a.do_experts) {
         if (a.mix.n > 0) {
             const KMix k = kmix(a.mix);
             mix_launch(a.mix, [&](auto cb) {
-                win_gu_mix_kernel<decltype(cb)::value><<<dim3((unsigned) (a.n_ff / kCols), (unsigned) groups, 2u), kThreads, 0, s>>>(w, k);
+                const dim3 gu((unsigned) (a.n_ff / kCols), (unsigned) groups, 2u),
+                           dn((unsigned) (a.n_embd / kCols), (unsigned) groups);
+#if defined(MAYA_USE_HIP)
+                if (exl3_nt_win(w)) {
+                    win_gu_mix_kernel<decltype(cb)::value, true><<<gu, kThreads, 0, s>>>(w, k);
+                    EXL3_WIN_SWIGLU(w, groups, s);
+                    win_down_mix_kernel<decltype(cb)::value, true><<<dn, kThreads, 0, s>>>(w, k);
+                    return;
+                }
+#endif
+                win_gu_mix_kernel<decltype(cb)::value><<<gu, kThreads, 0, s>>>(w, k);
                 EXL3_WIN_SWIGLU(w, groups, s);
-                win_down_mix_kernel<decltype(cb)::value><<<dim3((unsigned) (a.n_embd / kCols), (unsigned) groups), kThreads, 0, s>>>(w, k);
+                win_down_mix_kernel<decltype(cb)::value><<<dn, kThreads, 0, s>>>(w, k);
             });
         } else if (!dispatch<RunWin>(a.lay.k2[0], a.lay.cb, w, groups, s) ||
                    !dispatch<RunWinDown>(a.lay.k2[2], a.lay.cb, w, groups, s)) {
             return false;
         }
     }
-    if (a.do_combine) {
+    if (a.do_combine && !a.rows) {
         if (a.wait_ptr != nullptr) win_wait_kernel<<<1, 32, 0, s>>>(a.wait_ptr, a.wait_val);
         win_combine_kernel<<<dim3((unsigned) (a.n_embd / kCols), (unsigned) a.T), kCols, 0, s>>>(w);
     }

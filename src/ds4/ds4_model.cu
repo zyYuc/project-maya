@@ -54,6 +54,7 @@
 #include "ds4_reader_cpus.hpp"
 #include "ds4_tp_kind.hpp"
 #include "ds4_store.hpp"
+#include "ds4_wait.hpp"
 #include "ds4_vision.cuh"
 #include "maya/kernels/cpu/exl3_cpu.hpp"
 #include "maya/kernels/exl3.hpp"
@@ -877,6 +878,29 @@ struct Chunk {
     uint8_t* hand[2] = {nullptr, nullptr};
     unsigned* hand_flag[2] = {nullptr, nullptr};
     unsigned* hand_ack = nullptr;
+    // (DS4_PROMPT_LIGHT) the routed layer's light experts (a mask over its virtual slots: run_set leaves them out) and
+    // the lead's buffers for them: lt_hx / lt_hy (pinned, mapped) the rows out to the helper and its rows back, lt_hb
+    // (pinned, mapped) the helper's bounds, lt_prow / lt_lidx (pinned) packed row -> sorted row and back, their device
+    // copies, and on the helper its stream, FP16 hidden rows and row indices 0, 1, ...
+    const char* light = nullptr;
+    int light_n = 0;
+    float *lt_hx = nullptr, *lt_hy = nullptr;
+    int *lt_hb = nullptr, *lt_prow = nullptr, *lt_lidx = nullptr, *lt_dprow = nullptr, *lt_dlidx = nullptr;
+    int lt_lcap = 0;
+    cudaStream_t lt_st = nullptr;
+    cudaEvent_t lt_g = nullptr, lt_h = nullptr;
+    uint16_t* lt_hh = nullptr;
+    int* lt_ident = nullptr;
+    int* lt_xtok = nullptr;   // (DS4_LIGHT_X_ONCE: pinned, mapped) packed row -> the chunk's row of its token
+    // (DS4_LIGHT_F16) the rows out and back as FP16 (pinned, mapped) and, on the helper, their F32 copies
+    uint16_t *lt_hx16 = nullptr, *lt_hy16 = nullptr;
+    float *lt_hxf = nullptr, *lt_hyf = nullptr;
+    bool lt_f16 = false;      // (this layer's light rows went FP16: light_add16)
+    // (DS4_LIGHT_WIN) the window launch's groups (pinned, mapped: blob addresses, bounds, rows, the count) and on the
+    // helper its F32 gate / up values, a row each
+    unsigned long long* lt_wgp = nullptr;
+    int *lt_wgs = nullptr, *lt_went = nullptr, *lt_wng = nullptr;
+    float *lt_wh = nullptr, *lt_wu = nullptr;
     unsigned arb_seq = 0;        // the group's chunk all-reduces
     ArAux ar_aux;                // (allreduce_dma's pieces: its copies out on a stream of their own)
     // the attention's sums slab by slab beside the next slab's compute: a stream of their own (its own ArAux), and
@@ -1079,6 +1103,7 @@ struct Layer {
     std::vector<int> last_picks;                // the picks of a run's last rows through the layer, kPicks a row (warm_after)
     std::array<uint8_t*, 4> spare_host = {nullptr, nullptr, nullptr, nullptr};
     std::vector<float> heat;
+    std::vector<float> pool_ph;   // (DS4_SETTLE_POOL_PROMPT: recent prompt reads' picks, the files' leg ranks by heat + it)
     std::vector<int> cpu_hits;                  // CPU-lane experts used since the cache last looked
     bool swap_pending = false;
     int sw_in = -1;                             // the expert a pending swap brings in (the recent slots leave it be)
@@ -1634,6 +1659,12 @@ struct Model::Impl {
     // DS4_HC_MSN=1 (with DS4_HC_FUSE=2): a decode window's hc_mix and hc_split_pre_norm - the attention's and the
     // FFN's, after their hc_post - in one launch each (hc_msn), the same bits (hc_msn_check compares them at load)
     bool hc_msn_on = false;
+    // DS4_ATTN_PF=<mask> (with DS4_MOE_LATE_PART): the late answer's wait (wait_seq_pf) reads the next layer's dense
+    // weights on the device ahead into the Infinity Cache while the card waits - mask 1 the attention's GEMVs (wq_a, wkv,
+    // wq_b, wo_a, wo_b), 2 the compressor's, the indexer's and the router's too, 4 the shared expert's; the same results
+    // (it only reads).  pf_sets[il][mi]: layer il's member mi's set (the next layer's member mi), empty: none
+    int attn_pf = 0;
+    std::vector<std::vector<PfSet>> pf_sets;
     // DS4_X_EARLY=1 (opt-in): a decode window's lead copies its rows' x into the request (host memory, for the CPU lane
     // and the helper) in the router GEMV's own launch - extra blocks beside the dots - instead of route_pair_kernel's
     // stores after the routing (333a / 334a: route_pair grows ~3.4 us a row, the x4 link's rate).  336a: a DMA copy on
@@ -1649,12 +1680,6 @@ struct Model::Impl {
     // DS4_ATTN_WMMA_DEC=1|2 (opt-in): route decode sparse attention on FP4 KV caches to the RDNA3/4 WMMA kernel
     // (16 heads/block sharing each unpacked KV row in LDS, skipping unpack_sel_kernel); 1: T >= 2, 2: T >= 1.
     int attn_wmma_dec = ds4_env("DS4_ATTN_WMMA_DEC") != nullptr ? std::atoi(ds4_env("DS4_ATTN_WMMA_DEC")) : 0;
-    // DS4_ATTN_PF=<mask> (with DS4_MOE_LATE_PART): the late answer's wait (wait_seq_pf) reads the next layer's dense
-    // weights on the device ahead into the Infinity Cache while the card waits - mask 1 the attention's GEMVs (wq_a, wkv,
-    // wq_b, wo_a, wo_b), 2 the compressor's, the indexer's and the router's too, 4 the shared expert's; the same results
-    // (it only reads).  pf_sets[il][mi]: layer il's member mi's set (the next layer's member mi), empty: none
-    int attn_pf = 0;
-    std::vector<std::vector<PfSet>> pf_sets;
     // DS4_AR_POST=1 (opt-in): the attention's hc_post in its all-reduce's sums (allreduce_post, DS4_AR2's two members) -
     // hc_post_kernel's expression on each summed value, the same bits, a launch fewer; not with hc_side or ablation
     bool ar_post = false;
@@ -1819,6 +1844,25 @@ struct Model::Impl {
     // ... as loaded (--no-expert-cache: what the flow's early reads go by, so a prompt is streamed and summed in the
     // same order whatever this process answered before)
     std::vector<uint32_t> prof_load;
+    double prof_t0 = 0;   // (when prof_load was read)
+    // DS4_PROFILE_PREFILL_W=<w> (default 1): a prompt chunk's picks count w each in the profile (0: the decode's
+    // alone - the placement then follows what the decode reads, which the helper's and the CPU lane's share of it
+    // bind; the prompt's own reads stream either way).  DS4_PROFILE_HALFLIFE_H=<h> (unset / 0: off): the profile
+    // written back holds what it held at the load halved every h hours since, so the placement follows recent use
+    static float profile_prefill_w() {
+        static const float v = [] {
+            const char* e = std::getenv("DS4_PROFILE_PREFILL_W");
+            return e != nullptr ? std::max(0.0f, (float) std::atof(e)) : 1.0f;
+        }();
+        return v;
+    }
+    static double profile_halflife_h() {
+        static const double v = [] {
+            const char* e = std::getenv("DS4_PROFILE_HALFLIFE_H");
+            return e != nullptr ? std::max(0.0, std::atof(e)) : 0.0;
+        }();
+        return v;
+    }
     Stats st;
     int cur_topk_n[kWin] = {}, cur_cand_n[kWin] = {};   // what the latest indexer / candidate source left, per query
                                                         // (plan_window's: the windows' plans are made in order)
@@ -2095,6 +2139,8 @@ struct Model::Impl {
         int ram = -1;   // (copy_mode, `in` held in RAM) the spare slot `out` is copied into from VRAM
         bool ready = true;   // failed GGUF copies are retired without publishing the spare
         unsigned win = 0;   // (win_now at the tick that queued it)
+        bool xch = false;   // (DS4_SETTLE_IDLE_MS) an idle exchange: `in` comes out of the helper's pool, `out` takes its place
+        const uint8_t* pool = nullptr;   // (xch) `in`'s blob in the helper's pool: the copy reads it there, not the file
     };
     static constexpr int kMaxSwaps = 8;
     // the swap rule: a CPU-lane expert in when its heat passes the coldest VRAM one's x margin + bonus; heat x decay
@@ -2461,6 +2507,7 @@ struct Model::Impl {
     // a hand-back that could not finish (a device selection, sync, copy or table write failed): an expert table may
     // name a slot the prompt path's buffers overwrote - no later request runs (forward / forward_chunks refuse)
     bool lend_broken = false;
+    std::atomic<bool> wait_wedged{false};   // (a bounded host wait timed out: that stream still holds work - the engine must end)
     static constexpr const char* kLendBroken =
         "the prompt path's room could not be handed back - the expert tables are unknown; restart the engine";
     // Model::broken: no later request can trust this process's state - the hand-back above failed, or a layer device's
@@ -2470,7 +2517,7 @@ struct Model::Impl {
     // allocation, a bad argument - is not one.  The helper is not asked: an error there already hands its picks to the
     // CPU lane (helper_dead) and the layer devices go on
     bool broken() {
-        if (lend_broken || front_dead) return true;
+        if (lend_broken || front_dead || wait_wedged.load(std::memory_order_relaxed)) return true;
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         // A timed-out peer collective can leave valid GPU streams but invalid model state.
         // Its error stays set for this process, so reset cannot make a later request safe.
@@ -2957,6 +3004,12 @@ struct Model::Impl {
     }
     int abl_seq() const { return sqs.empty() || sq_pt < 0 || sq_pt >= (int) abl_on.size() ? 0 : sq_pt; }
     bool abl_row(int seq) const { return seq >= 0 && seq < (int) abl_on.size() && abl_on[(size_t) seq] != 0; }
+    bool ablate_active(const Dev& d, int T, const WinPlan& wp) const {
+        if (d.abl_r == nullptr || abl_on.empty()) return false;
+        if (wp.nrow <= 0 || wp.nrow != T) return abl_on[(size_t) abl_seq()] != 0;
+        for (int t = 0; t < T; ++t) if (abl_row(wp.rseq[t])) return true;
+        return false;
+    }
     static const Layer& member(const Layer& l, int m) { return m == 0 ? l : l.mates[(size_t) m - 1]; }
     // bytes of a VRAM slot of l's experts (a member's part of each, in a group)
     static size_t unit(const Layer& l) { return l.nm > 1 ? l.hblob : l.blob; }
@@ -2983,11 +3036,37 @@ struct Model::Impl {
     // back after), so their chunk buffers hold no VRAM of their own between prompts and a larger chunk costs the
     // decode nothing.  Not on one GPU: lent there, the answers came out wrong (not found yet).  Opt-in until a
     // DeepSeek EXL3 pack has run it on our machines (a layer split that lends refuses to load where its layers keep too
-    // few recent slots for the chunk)
+    // few recent slots for the chunk).  An EXL3 pack read in place (--mmap-experts on) lends too: every expert's file
+    // backs it, so the lent tail is the coldest VRAM slots as a GGUF's (no recent slots needed), their experts streamed
+    // from the files while lent and read back from them after (borrow_end, read_blob_file)
     bool exl3_lend_on() const {
         const char* v = ds4_env("DS4_EXL3_LEND");
-        return v != nullptr && std::atoi(v) != 0 && devs.size() > 1 && !file_experts && !pk.gguf && o.expert_cache &&
-               recent_n > 0;
+        return v != nullptr && std::atoi(v) != 0 && devs.size() > 1 && !pk.gguf &&
+               (file_experts || (o.expert_cache && recent_n > 0));
+    }
+    // expert e of l read from the model's files as its blob (the VRAM slots' layout): a GGUF's from its matrices, an
+    // EXL3 expert's file region repacked (region: the caller's scratch)
+    bool read_blob_file(const Layer& l, int e, uint8_t* blob, std::vector<uint8_t>& region, bool cached = false) const {
+        if (l.lay.fmt == gg::kFmtMXFP4) return read_mx_file(l, e, blob, cached);
+        region.resize(l.region_bytes[(size_t) e]);
+        const bool read = e < (int) l.esplit.size() && l.esplit[(size_t) e]
+                              ? read_split(l, e, region.data())
+                              : cached ? os::pread_full(pk.fds[(size_t) l.region_file[(size_t) e]], region.data(),
+                                                        region.size(), l.region_off[(size_t) e])
+                                       : pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e], region.size(),
+                                                    region.data());
+        if (read) repack(l, e, region.data(), blob);
+        return read;
+    }
+    // (an expert read back into VRAM: one copy of it there again - its file pages need not stay cached)
+    void drop_file_pages(const Layer& l, int e) const {
+        if (l.lay.fmt == gg::kFmtMXFP4)
+            for (int r = 0; r < 3; ++r)
+                os::advise(pk.fds[(size_t) l.mx_file[r]], l.mx_off[r] + (uint64_t) e * l.mx_stride[r], mx_part_bytes(l, r),
+                           false);
+        else if (!(e < (int) l.esplit.size() && l.esplit[(size_t) e]))
+            os::advise(pk.fds[(size_t) l.region_file[(size_t) e]], l.region_off[(size_t) e], l.region_bytes[(size_t) e],
+                       false);
     }
     static bool tp_borrow_on() {
         const auto on = [](const char* v) { return v != nullptr && std::atoi(v) != 0; };
@@ -5561,6 +5640,7 @@ struct Model::Impl {
             }
         }
         prof_load = prof;
+        prof_t0 = now_ms();
 
         // --parallel: the other conversations' rings, partial groups and KV (before the experts: they take what is left)
         if (!alloc_seqs(err)) return false;
@@ -6723,11 +6803,21 @@ struct Model::Impl {
         }
         return true;
     }
-    // hc_mix over a chunk: the dots by an F32 GEMM, then the rms scale
+    // hc_mix over a chunk: the dots by an F32 GEMM, then the rms scale.  DS4_HC_MIX_ROWS=1 (opt-in): one launch
+    // instead, a block a token reading its row once for all its mixes - the decode path's hc_mix bits (the GEMM's
+    // M = 24 by K = 16,384 leaves a few workgroups busy: ~0.7-0.9 ms a call at 129-513 rows, twice a layer)
+    static bool hc_mix_rows_on() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_HC_MIX_ROWS");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
     bool hc_mix_chunk(Dev& d, Chunk& c, const float* h, const float* fn, int T, float* mixes, std::string& err) {
         const int hcd = g.hc * g.dim, n_mix = (2 + g.hc) * g.hc;
         if (hc_mix_fused_on() && T >= kPromptFastMinT && hc_mix_scale_chunk(h, fn, hcd, n_mix, T, g.eps, mixes, d.st))
             return true;
+        if (hc_mix_rows_on() && hc_mix_rows(h, fn, hcd, n_mix, T, g.eps, mixes, d.st)) return true;
         const float one = 1.0f, zero = 0.0f;
         if (cublasSgemm(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, n_mix, T, hcd, &one, fn, hcd, h, hcd, &zero, mixes, 32) !=
             CUBLAS_STATUS_SUCCESS) {
@@ -6904,12 +6994,22 @@ struct Model::Impl {
         std::vector<char> spec_k;
         bool spec(int k) const { return k >= 0 && (size_t) k < spec_k.size() && spec_k[(size_t) k]; }
         std::vector<int> routed_bounds;
+        std::vector<char> light;   // (DS4_PROMPT_LIGHT) the routed layer's experts the helper computes: never copied
         // (DS4_READAHEAD_PICKED) batch q's experts read_ahead advises - its routed layer's picked ones that are read
         // from the files - written by the device's thread (ra_publish), then ra_routed past q (release)
         std::vector<std::vector<int>> ra_pick;
         std::atomic<size_t> ra_routed{0};
+        size_t light_n = 0, light_rows = 0;
         size_t skipped = 0, copied = 0;
         size_t pooled = 0;   // (DS4_FLOW_HELPER: EXL3 experts staged out of the helper's pool)
+        // (DS4_FLOW_STATS) the copied experts by how many of the chunk's rows (token picks) each serves: 1, 2, 3-4,
+        // 5-8, 9-16, 17-32, 33-64, 65+ - how much of the link a light expert takes for little work
+        size_t rows_hist[8] = {};
+        static int rows_bucket(int n) {
+            int b = 0;
+            while (b < 7 && n > (1 << b)) ++b;
+            return b;
+        }
     };
     // in place (file_experts): the batches' file regions read ahead of their copies - POSIX_FADV_WILLNEED, the kernel
     // reading them in the background in large requests, where the copies alone fault the pages in a few at a time -
@@ -6973,8 +7073,8 @@ struct Model::Impl {
         return on;
     }
     // (DS4_READAHEAD_PICKED, the device's thread) chunk k's layer L0 routed: its batches' experts that copy_ahead will
-    // read - picked (bounds b), stream slots as copy_ahead's - for read_ahead, published
-    void ra_publish(Streamer& S, const Layer& L0, int k, const std::vector<int>& b) const {
+    // read - picked (bounds b), not the helper's (lmask), stream slots as copy_ahead's - for read_ahead, published
+    void ra_publish(Streamer& S, const Layer& L0, int k, const std::vector<int>& b, const std::vector<char>& lmask) const {
         if (S.ra_pick.empty()) return;
         size_t q = S.kp;
         while (q < S.b.size() && !(S.b[q].il == L0.il && S.b[q].k == k)) ++q;
@@ -6985,7 +7085,7 @@ struct Model::Impl {
             v.clear();
             for (int i = 0; i < bt.n; ++i) {
                 const size_t sv = (size_t) L0.pv_n + bt.j0 + i;
-                if (b[sv + 1] <= b[sv]) continue;
+                if (b[sv + 1] <= b[sv] || (!lmask.empty() && lmask[sv])) continue;
                 v.push_back(L0.host_list[(size_t) (bt.j0 + i)]);
             }
         }
@@ -7002,7 +7102,8 @@ struct Model::Impl {
     bool stage_needed(const Layer& l, int e) const { return !stream_direct(l, e) || l.nm > 1; }
     // (DS4_FLOW_HELPER, an EXL3 pack in place) expert e of l in the helper's pool: its blob there - the VRAM slots'
     // layout, the bytes its file region repacks to - which the prompt's copy is staged out of instead of the files
-    // (the helper's static pool: never rewritten while it holds e).  nullptr: from the files, as before
+    // (the helper's pool: never rewritten while it holds e - DS4_SETTLE_IDLE_MS's exchanges and DS4_SETTLE_POOL's
+    // moves, only while idle).  nullptr: from the files, as before
     const uint8_t* x3_pool(const Layer& l, int e) const {
         if (!flow_helper || !file_experts || l.lay.fmt == gg::kFmtMXFP4 || l.n_cls > 1 || !helper_owned(l, e) ||
             helper_dead.load(std::memory_order_relaxed))
@@ -7138,24 +7239,21 @@ struct Model::Impl {
                 if (!skip_unpicked || bt.il != S.routed_layer || bt.k != S.routed_chunk) return true;
                 const size_t v = (size_t) l0.pv_n + bt.j0 + i;   // (the streamed ones' virtual slots: from pv_n - slots lent
                                                                   //  to a prompt's buffers stream too, plan_streams)
+                if (!S.light.empty() && S.light[v]) return false;   // (DS4_PROMPT_LIGHT: the helper computes it)
                 return S.routed_bounds[v + 1] > S.routed_bounds[v];
             };
             int mi = 0;
             for (int m = 0; m < l0.nm; ++m)
                 if (member(l0, m).dev == di) mi = m;
+            if (S.cp >= (size_t) P) CK(cudaStreamWaitEvent(c.cs, c.freed[half], 0));
             uint8_t* sb = nullptr;   // in place: the batch's regions in the part's staging slots
             bool staged = false;     // (a batch of copies in place, alone: nothing to stage)
             for (int i = 0; i < bt.n && !staged; ++i)
                 staged = stage_needed(l0, l0.host_list[(size_t) (bt.j0 + i)]);
             // (DS4_FLOW_HELPER, EXL3: each item's source decided once - its staging and its copy must agree)
             std::vector<const uint8_t*> pool((size_t) bt.n, nullptr);
-            const bool reuse = S.cp >= (size_t) P;
-            const bool use_stage = c.stage != nullptr && staged;
-            // Release the host staging buffer while the previous copy is still the only batch in scope.
-            // The next batch's GPU ring dependency must be queued after this host wait.
-            if (reuse && use_stage) CK(cudaEventSynchronize(c.filled[half]));
-            if (reuse) CK(cudaStreamWaitEvent(c.cs, c.freed[half], 0));
-            if (use_stage) {
+            if (c.stage != nullptr && staged) {
+                if (S.cp >= (size_t) P) CK(cudaEventSynchronize(c.filled[half]));   // (its last batch's copies out)
                 sb = c.stage + (size_t) half * (c.ring_n / P) * c.stage_stride;
                 for (int i = 0; i < bt.n; ++i) pool[(size_t) i] = x3_pool(l0, l0.host_list[(size_t) (bt.j0 + i)]);
                 std::atomic<bool> bad{false};
@@ -7173,6 +7271,10 @@ struct Model::Impl {
             for (int i = 0; i < bt.n; ++i) {
                 if (!picked(i)) { ++S.skipped; continue; }
                 if (skip_unpicked) ++S.copied;
+                if (skip_unpicked && bt.il == S.routed_layer && bt.k == S.routed_chunk) {   // (DS4_FLOW_STATS)
+                    const size_t v = (size_t) l0.pv_n + bt.j0 + i;
+                    ++S.rows_hist[Streamer::rows_bucket(S.routed_bounds[v + 1] - S.routed_bounds[v])];
+                }
                 uint8_t* dst = c.ring + ((size_t) half * (c.ring_n / P) + i) * c.ring_stride;
                 if (!copy_streamed(l0, mi, l0.host_list[(size_t) (bt.j0 + i)], sb != nullptr ? sb + (size_t) i * c.stage_stride
                                                                                              : nullptr,
@@ -7737,7 +7839,8 @@ struct Model::Impl {
                 if (c.n_read > c.n_dma) c.io->wait_any(500);
                 else {
                     const Chunk::Item& it = fit(c, c.n_read);
-                    if (it.stage >= 0) CK(cudaEventSynchronize(c.stage_ev[(size_t) it.stage]));
+                    if (it.stage >= 0 && !event_bounded(c.stage_ev[(size_t) it.stage],
+                                                        "the prompt path's staging copy", err)) return false;
                 }
                 c.wait_ms += now_ms() - tw;
                 continue;
@@ -7786,6 +7889,283 @@ struct Model::Impl {
 
     // a run's VRAM experts [i0, i1) of layer L0 (its own slots, then the tail's it kept: their blobs at member x's
     // vram_base and xbase), through run_set with layer l's layout
+    // DS4_PROMPT_LIGHT=<R> (opt-in, 0/unset: off): a prompt chunk's streamed experts that at most R of its rows pick
+    // and the helper GPU's pool holds (DS4_FLOW_HELPER, an EXL3 pack in place) are computed on the helper instead of
+    // copied to the members: their rows go out (light_gather, ~16 KB a row), the helper runs the prompt's set kernels
+    // over each one's blob in its pool, the sums come back (light_add on the lead, before the all-reduce).  A short
+    // prompt's copies are its bottleneck (a 2K read: the links ~6.7 s busy, the kernels ~3.0 s), and ~half the experts
+    // it copies serve at most 8 rows.  Not bit for bit: the helper's sums and the order they join the lead's differ.
+    // DS4_PROMPT_LIGHT_CAP: the rows a layer may send (4096)
+    static int prompt_light() {
+        static const int r = [] {
+            const char* v = ds4_env("DS4_PROMPT_LIGHT");
+            return v != nullptr ? std::max(0, std::min(512, std::atoi(v))) : 0;
+        }();
+        return r;
+    }
+    // DS4_PROMPT_LIGHT_SMALL=<r> (opt-in; with DS4_PROMPT_LIGHT): a chunk of at most DS4_PROMPT_LIGHT_SMALL_MAX
+    // (1024) tokens takes the light cut r - its experts of more than r rows copied to the members, not computed on
+    // the helper (in a small read the helper is the expert stage's critical path; in a large one the copies are)
+    static int prompt_light_for(int T) {
+        static const int r = [] {
+            const char* v = ds4_env("DS4_PROMPT_LIGHT_SMALL");
+            return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+        }();
+        static const int n = [] {
+            const char* v = ds4_env("DS4_PROMPT_LIGHT_SMALL_MAX");
+            return v != nullptr ? std::max(1, std::atoi(v)) : 1024;
+        }();
+        return r > 0 && T <= n ? std::min(r, prompt_light()) : prompt_light();
+    }
+    // DS4_LIGHT_X_ONCE=1 (opt-in): the light rows' input as the chunk's rows, each token's once, and a packed row ->
+    // token table (light_xtok) the helper's kernels index - not a row a pick.  The same values in: the same bits
+    static bool light_x_once() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_LIGHT_X_ONCE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    // DS4_LIGHT_F16=1 (opt-in; with DS4_LIGHT_X_ONCE): the light rows over the link as FP16 both ways, as the
+    // all-reduce sends its sums - the lead's rows out as FP16 (the helper widens them to F32), the helper's rows back
+    // as FP16 (light_add16).  Not bit for bit: the rows rounded to FP16
+    static bool light_f16() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_LIGHT_F16");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    static int light_cap() {
+        static const int n = [] {
+            const char* v = ds4_env("DS4_PROMPT_LIGHT_CAP");
+            return v != nullptr ? std::max(64, std::atoi(v)) : 4096;
+        }();
+        return n;
+    }
+    // DS4_LIGHT_WIN=<W> (opt-in, 0/unset: off; with DS4_PROMPT_LIGHT, an EXL3 pack): the light experts of at most W
+    // rows go to the helper as one launch pair for the layer - the decode window's kernels in their rows mode
+    // (exl3::win_experts, WinArgs::rows: an entry a packed row, each expert's weights decoded once per 8 of its rows)
+    // - instead of a set-kernel pair each (~250 launches a layer, ~350 us an expert).  The others as before.  Not bit
+    // for bit (the window kernels' sums, F32 gate / up values), as the light path already is not
+    static int light_win() {
+        static const int w = [] {
+            const char* v = ds4_env("DS4_LIGHT_WIN");
+            return v != nullptr ? std::max(0, std::min(64, std::atoi(v))) : 0;
+        }();
+        return w;
+    }
+    bool light_ok(const Layer& L0) const {
+        return prompt_light() > 0 && helper_id >= 0 && flow_helper && file_experts && !helper_dead.load() &&
+               L0.lay.fmt != gg::kFmtMXFP4 && L0.n_cls == 1 && !L0.helper.empty();
+    }
+    // (the lead) the light experts' rows out and the helper's work in: lv their virtual slots, b the chunk's bounds
+    bool light_send(Dev& d, Chunk& c, const Layer& L0, const std::vector<int>& lv, const std::vector<int>& b, int T,
+                    std::string& err) {
+        const int D = g.dim, cap = light_cap(), R = prompt_light(), nr = T * L0.k_exp;
+        cudaStream_t s = d.st;
+        if (c.lt_hx == nullptr) {   // (once: the lead's buffers, the helper's stream and scratch)
+            bool ok = cudaHostAlloc((void**) &c.lt_hx, (size_t) cap * D * 4, cudaHostAllocMapped | cudaHostAllocPortable) ==
+                          cudaSuccess &&
+                      cudaHostAlloc((void**) &c.lt_hy, (size_t) cap * D * 4, cudaHostAllocMapped | cudaHostAllocPortable) ==
+                          cudaSuccess &&
+                      cudaHostAlloc((void**) &c.lt_hb, (size_t) (g.n_exp + 1) * 4,
+                                    cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                      cudaHostAlloc((void**) &c.lt_prow, (size_t) cap * 4, cudaHostAllocDefault) == cudaSuccess &&
+                      cudaMalloc((void**) &c.lt_dprow, (size_t) cap * 4) == cudaSuccess &&
+                      cudaEventCreateWithFlags(&c.lt_g, cudaEventDisableTiming) == cudaSuccess;
+            ok = ok && cudaSetDevice(helper_id) == cudaSuccess &&
+                 cudaStreamCreateWithFlags(&c.lt_st, cudaStreamNonBlocking) == cudaSuccess &&
+                 (pk.gguf ? gg::prepare(c.lt_st) : x3::prepare(c.lt_st)) &&
+                 cudaMalloc((void**) &c.lt_hh, (size_t) R * g.ff * 2) == cudaSuccess &&
+                 cudaMalloc((void**) &c.lt_ident, (size_t) cap * 4) == cudaSuccess &&
+                 cudaEventCreateWithFlags(&c.lt_h, cudaEventDisableTiming) == cudaSuccess;
+            if (ok) {
+                std::vector<int> id((size_t) cap);
+                for (int i = 0; i < cap; ++i) id[(size_t) i] = i;
+                ok = cudaMemcpy(c.lt_ident, id.data(), id.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+            }
+            ok = cudaSetDevice(d.id) == cudaSuccess && ok;
+            if (!ok) {
+                err = "DS4_PROMPT_LIGHT: its buffers (" + std::to_string((size_t) cap * D * 8 >> 20) + " MB pinned) failed";
+                return false;
+            }
+            std::fprintf(stderr, "ds4: DS4_PROMPT_LIGHT=%d: a prompt chunk's experts of at most %d rows from the helper's "
+                                 "pool computed on CUDA%d, not copied (up to %d rows a layer)\n",
+                         R, R, helper_id, cap);
+        }
+        const int WR = pk.gguf ? 0 : light_win();
+        if (WR > 0 && c.lt_wgp == nullptr) {   // (once: the window launch's tables and the helper's gate / up rows)
+            bool ok = cudaHostAlloc((void**) &c.lt_wgp, (size_t) g.n_exp * 8, cudaHostAllocMapped | cudaHostAllocPortable) ==
+                          cudaSuccess &&
+                      cudaHostAlloc((void**) &c.lt_wgs, (size_t) (g.n_exp + 1) * 4,
+                                    cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                      cudaHostAlloc((void**) &c.lt_went, (size_t) cap * 4, cudaHostAllocMapped | cudaHostAllocPortable) ==
+                          cudaSuccess &&
+                      cudaHostAlloc((void**) &c.lt_wng, 4, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess;
+            ok = ok && cudaSetDevice(helper_id) == cudaSuccess &&
+                 cudaMalloc((void**) &c.lt_wh, (size_t) cap * g.ff * 4) == cudaSuccess &&
+                 cudaMalloc((void**) &c.lt_wu, (size_t) cap * g.ff * 4) == cudaSuccess;
+            ok = cudaSetDevice(d.id) == cudaSuccess && ok;
+            if (!ok) {
+                err = "DS4_LIGHT_WIN: its buffers (" + std::to_string((size_t) cap * g.ff * 8 >> 20) +
+                      " MB on the helper) failed";
+                return false;
+            }
+            std::fprintf(stderr, "ds4: DS4_LIGHT_WIN=%d: the light experts of at most %d rows in one window launch pair a "
+                                 "layer on CUDA%d (the others a set-kernel pair each)\n",
+                         WR, WR, helper_id);
+        }
+        if (nr > c.lt_lcap) {   // (the sorted rows' map: the chunk's rows grow it)
+            if (c.lt_lidx != nullptr) cudaFreeHost(c.lt_lidx);
+            if (c.lt_dlidx != nullptr) cudaFree(c.lt_dlidx);
+            c.lt_lidx = nullptr;
+            c.lt_dlidx = nullptr;
+            if (cudaHostAlloc((void**) &c.lt_lidx, (size_t) nr * 4, cudaHostAllocDefault) != cudaSuccess ||
+                cudaMalloc((void**) &c.lt_dlidx, (size_t) nr * 4) != cudaSuccess) {
+                err = "DS4_PROMPT_LIGHT: its row map failed";
+                return false;
+            }
+            c.lt_lcap = nr;
+        }
+        std::fill(c.lt_lidx, c.lt_lidx + nr, -1);
+        int p = 0;
+        for (size_t q = 0; q < lv.size(); ++q) {
+            const int v = lv[q];
+            c.lt_hb[q] = p;
+            for (int r = b[(size_t) v]; r < b[(size_t) v + 1]; ++r) {
+                c.lt_prow[p] = r;
+                c.lt_lidx[r] = p++;
+            }
+        }
+        c.lt_hb[lv.size()] = p;
+        CK(cudaMemcpyAsync(c.lt_dprow, c.lt_prow, (size_t) p * 4, cudaMemcpyHostToDevice, s));
+        CK(cudaMemcpyAsync(c.lt_dlidx, c.lt_lidx, (size_t) nr * 4, cudaMemcpyHostToDevice, s));
+        const bool x_once = (light_x_once() || light_f16()) && T <= cap &&
+                            (c.lt_xtok != nullptr || cudaHostAlloc((void**) &c.lt_xtok, (size_t) cap * 4,
+                                                                   cudaHostAllocMapped | cudaHostAllocPortable) ==
+                                                         cudaSuccess);
+        if (x_once && light_f16() && c.lt_hx16 == nullptr) {   // (once: DS4_LIGHT_F16's rows)
+            bool ok = cudaHostAlloc((void**) &c.lt_hx16, (size_t) cap * D * 2, cudaHostAllocMapped | cudaHostAllocPortable) ==
+                          cudaSuccess &&
+                      cudaHostAlloc((void**) &c.lt_hy16, (size_t) cap * D * 2, cudaHostAllocMapped | cudaHostAllocPortable) ==
+                          cudaSuccess;
+            ok = ok && cudaSetDevice(helper_id) == cudaSuccess &&
+                 cudaMalloc((void**) &c.lt_hxf, (size_t) cap * D * 4) == cudaSuccess &&
+                 cudaMalloc((void**) &c.lt_hyf, (size_t) cap * D * 4) == cudaSuccess;
+            ok = cudaSetDevice(d.id) == cudaSuccess && ok;
+            if (!ok) {
+                err = "DS4_LIGHT_F16: its buffers failed";
+                return false;
+            }
+        }
+        c.lt_f16 = x_once && light_f16();
+        if (c.lt_f16) {   // (DS4_LIGHT_F16) the chunk's rows as FP16, each token's once
+            light_xtok(c.lt_xtok, c.row_tok, c.lt_dprow, p, s);
+            x3::rows_f16(c.x, D, nullptr, T, D, c.lt_hx16, s);
+        } else if (x_once) {   // (DS4_LIGHT_X_ONCE) the chunk's rows, each token's once, and packed row -> its token's row
+            light_xtok(c.lt_xtok, c.row_tok, c.lt_dprow, p, s);
+            CK(cudaMemcpyAsync(c.lt_hx, c.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, s));
+        } else {
+            light_gather(c.lt_hx, c.x, c.row_tok, c.lt_dprow, p, D, s);
+        }
+        const int* xrow = x_once ? c.lt_xtok : c.lt_ident;   // (the helper's kernels: packed row -> its input row)
+        const float* hx = c.lt_f16 ? c.lt_hxf : c.lt_hx;     // (their input rows: F32, the helper's copy with F16)
+        float* hy = c.lt_f16 ? c.lt_hyf : c.lt_hy;           // (their output rows: F32, the helper's with F16)
+        CK(cudaEventRecord(c.lt_g, s));
+        CK(cudaEventSynchronize(c.lt_g));   // (the rows are in host memory: the helper reads them there)
+        const int e0 = x3::launch_errors();
+        bool ok = cudaSetDevice(helper_id) == cudaSuccess;
+        if (ok && c.lt_f16) half_f32(c.lt_hxf, c.lt_hx16, (size_t) T * D, c.lt_st);   // (DS4_LIGHT_F16: the rows in)
+        int nw = 0, wrows = 0, wmax = 0;   // (DS4_LIGHT_WIN: its groups, rows, most rows a group)
+        int WL = WR;   // (DS4_LIGHT_WIN, this call's: 0 when the window launch would refuse it - decided up front, so
+                       //  those experts take the set kernels instead of failing the request)
+        if (WL > 0) {
+            int n = 0;
+            for (size_t q = 0; q < lv.size(); ++q) n += c.lt_hb[q + 1] - c.lt_hb[q] <= WL;
+            x3::WinArgs t;
+            t.rows = true;
+            t.lay = L0.lay;
+            t.T = c.lt_hb[lv.size()];
+            t.k = 1;
+            t.max_groups = n;
+            t.n_embd = D;
+            t.n_ff = g.ff;
+            if (n > 0 && !x3::win_rows_covered(t)) {
+                static std::atomic<bool> said{false};
+                if (!said.exchange(true))
+                    std::fprintf(stderr,
+                                 "ds4: DS4_LIGHT_WIN: layer %d's %d light experts are not a window launch's (gate K %g, "
+                                 "up K %g, n_ff %d, %d rows); the set kernels take them (said once)\n",
+                                 L0.il, n, L0.lay.k2[0] / 2.0, L0.lay.k2[1] / 2.0, g.ff, t.T);
+                WL = 0;
+            }
+        }
+        if (WL > 0) c.lt_wgs[0] = 0;
+        for (size_t q = 0; ok && q < lv.size(); ++q) {
+            const int e = L0.host_list[(size_t) (lv[q] - L0.pv_n)];
+            const int rows = c.lt_hb[q + 1] - c.lt_hb[q];
+            if (WL > 0 && rows <= WL) {   // (the window launch's: its rows are the packed rows hb[q] ..)
+                const uint8_t* wb = x3_pool(L0, e);
+                if (wb == nullptr) {
+                    ok = false;
+                    break;
+                }
+                c.lt_wgp[nw] = (unsigned long long) wb;
+                for (int r = c.lt_hb[q]; r < c.lt_hb[q + 1]; ++r) c.lt_went[wrows++] = r;
+                c.lt_wgs[++nw] = wrows;
+                wmax = std::max(wmax, rows);
+                continue;
+            }
+            x3::SetArgs sa;
+            sa.wbase = x3_pool(L0, e);
+            sa.stride = L0.blob;
+            sa.lay = L0.lay;
+            sa.n_exp = 1;
+            sa.bounds = c.lt_hb + q;
+            sa.row0 = c.lt_hb[q];
+            sa.max_rows = c.lt_hb[q + 1] - c.lt_hb[q];
+            sa.n_embd = D;
+            sa.n_ff = g.ff;
+            sa.limit = g.lim;
+            if (sa.wbase == nullptr) {
+                ok = false;
+                break;
+            }
+            x3::set_gate_up(sa, hx, D, xrow + sa.row0, c.lt_hh, g.ff, c.lt_st);
+            x3::set_down(sa, c.lt_hh, g.ff, hy + (size_t) sa.row0 * D, D, c.lt_st);
+        }
+        if (ok && nw > 0) {   // (DS4_LIGHT_WIN) one launch pair for those: an entry a packed row, out at lt_hy's row
+            *c.lt_wng = nw;
+            x3::WinArgs w;
+            w.rows = true;
+            w.grp_ptr = c.lt_wgp;
+            w.grp_start = c.lt_wgs;
+            w.grp_ent = c.lt_went;
+            w.n_groups = c.lt_wng;
+            w.x = hx;
+            w.x_stride = D;
+            w.x_row = x_once ? c.lt_xtok : nullptr;
+            w.h = c.lt_wh;
+            w.u = c.lt_wu;
+            w.part = hy;
+            w.lay = L0.lay;
+            w.T = c.lt_hb[lv.size()];   // (the entries: the packed rows, every one below it)
+            w.k = 1;
+            w.max_groups = nw;
+            w.max_rows = wmax;
+            w.n_embd = D;
+            w.n_ff = g.ff;
+            w.limit = g.lim;
+            ok = x3::win_experts(w, c.lt_st);
+        }
+        if (ok && c.lt_f16) x3::rows_f16(c.lt_hyf, D, nullptr, p, D, c.lt_hy16, c.lt_st);   // (DS4_LIGHT_F16: rows back)
+        ok = ok && cudaEventRecord(c.lt_h, c.lt_st) == cudaSuccess && cudaGetLastError() == cudaSuccess &&
+             x3::launch_errors() == e0;
+        ok = cudaSetDevice(d.id) == cudaSuccess && ok;
+        if (!ok) err = "DS4_PROMPT_LIGHT: the helper's launches failed (layer " + std::to_string(L0.il) + ")";
+        return ok;
+    }
     bool run_vram(Dev& d, Chunk& c, const Layer& L0, const Layer& l, const Layer& x, const int* b, int i0, int i1, int T,
                   std::string& err) {
         const int m = std::min(i1, L0.n_main), t0 = std::max(i0, L0.n_main);
@@ -7797,9 +8177,14 @@ struct Model::Impl {
     bool run_set(Dev& d, Chunk& c, const Layer& l, const uint8_t* wbase, int wb0, size_t stride, const int* d_bounds,
                  const int* b, int i0, int i1, int T, std::string& err) {
         const int D = g.dim, FF = l.ffn;
+        const auto light = [&](int i) { return c.light != nullptr && i < c.light_n && c.light[i]; };
         while (i0 < i1) {
+            if (light(i0)) {   // (DS4_PROMPT_LIGHT: the helper's, added by light_add)
+                ++i0;
+                continue;
+            }
             int j = i0 + 1;
-            while (j < i1 && b[j + 1] - b[i0] <= c.C) ++j;
+            while (j < i1 && !light(j) && b[j + 1] - b[i0] <= c.C) ++j;
             const int a = b[i0], nrows = b[j] - a;
             int max_rows = 0;
             for (int i = i0; i < j; ++i) max_rows = std::max(max_rows, b[i + 1] - b[i]);
@@ -8882,7 +9267,7 @@ struct Model::Impl {
         //  recent ones its part of the lent tail, their experts copies of RAM's to stream from while lent)
         for (Layer& l : L) {
             if (chunk <= 0 || l.mtp || l.n_cls > 1 || l.n_vram < l.n_exp || (size_t) l.dev >= chunks.size() ||
-                chunks[(size_t) l.dev] == nullptr || !chunks[(size_t) l.dev]->x3_lend)
+                chunks[(size_t) l.dev] == nullptr || !chunks[(size_t) l.dev]->x3_lend || file_experts)
                 continue;
             l.n_vram = l.n_exp - 1;
             if (o.verbose)
@@ -8909,7 +9294,7 @@ struct Model::Impl {
             //  is more - the tail stays expert slots between prompts and pictures, so it costs the decode nothing)
             const size_t vneed = di == 0 && vis_mode == kVisTail ? vt.room_bytes() + 256 : 0;
             // (an EXL3 lender: the cache's slots alone - the spare and the recent ones, whose experts RAM holds)
-            const int kmax = c.x3_lend ? std::min(min_slots - 1, recent_n) : min_slots - 1;
+            const int kmax = c.x3_lend && !file_experts ? std::min(min_slots - 1, recent_n) : min_slots - 1;
             const int k = (int) std::min<size_t>((std::max(need, vneed) + step - 1) / step, (size_t) std::max(0, kmax));
             const size_t cap = (size_t) k * step;
             if (vneed > cap)
@@ -8972,7 +9357,7 @@ struct Model::Impl {
             };
             needs(chunk);
             const bool gx3 = chunks[(size_t) mems[0]]->x3_lend;   // (an EXL3 group: the cache's slots alone)
-            const int k = tp_tail_k(need, step, gx3 ? std::min(min_slots - 1, recent_n) : min_slots - 1);
+            const int k = tp_tail_k(need, step, gx3 && !file_experts ? std::min(min_slots - 1, recent_n) : min_slots - 1);
             if (k > 0 && !tp_tail_fits(need, step, k)) {   // (few VRAM slots a layer: chunks the tails hold)
                 int c2 = chunk;
                 while (c2 > 256 && !tp_tail_fits(need, step, k)) {
@@ -9126,7 +9511,7 @@ struct Model::Impl {
             // a layer with experts on both sides keeps one VRAM slot free for the cache's swaps
             apply_slots(std::min(l.n_vram, l.n_exp), tail_cap);
             // (DS4_EXL3_LEND: the tail the cache's slots alone - an expert placed there has no copy in RAM to stream from)
-            if ((l.rc_n == 0 || l.n_main < l.rc_base) && l.n_main < l.n_slots && is_x3_lend) {
+            if (!file_experts && (l.rc_n == 0 || l.n_main < l.rc_base) && l.n_main < l.n_slots && is_x3_lend) {
                 err = "DS4_EXL3_LEND: layer " + std::to_string(l.il) + " keeps " + std::to_string(l.rc_n) +
                       " recent slots, its tail " + std::to_string(l.n_slots - l.n_main) +
                       " - fewer VRAM experts a layer than the lend needs (a smaller --prefill-chunk, or DS4_EXL3_LEND=0)";
@@ -11547,7 +11932,11 @@ struct Model::Impl {
             }
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
+            std::string e;
+            if (!sync_bounded(d, "the restore's stream", e)) {   // (a completion that never arrives: the engine ends)
+                std::fprintf(stderr, "ds4: %s\n", e.c_str());
+                return false;
+            }
         }
         pos = c.pos;
         toks.resize((size_t) pos);
@@ -13724,7 +14113,16 @@ struct Model::Impl {
                     std::fprintf(stderr, "ds4 direct packed swap: layer %d expert %d in, %d out\n",
                                  l.il, sw.in, sw.out);
             } else {
-                parts_to_blob(l, l.hh[(size_t) sw.in], B.a);
+                bool from_pool = false;
+                if (sw.xch && sw.pool != nullptr) {   // (the exchange: `in`'s bytes already in memory, in the idle helper's
+                    int cur = 0;                       //  pool - into pinned memory, no page cache, no file read)
+                    cudaGetDevice(&cur);
+                    from_pool = cudaSetDevice(helper_id) == cudaSuccess &&
+                                cudaMemcpy(B.a, sw.pool, l.blob, cudaMemcpyDeviceToHost) == cudaSuccess;
+                    if (!from_pool) (void) cudaGetLastError();
+                    cudaSetDevice(cur);
+                }
+                if (!from_pool) parts_to_blob(l, l.hh[(size_t) sw.in], B.a);
                 if (l.nm == 1) {
                     const Dev& d = devs[(size_t) l.dev];
                     cudaSetDevice(d.id);
@@ -14149,11 +14547,13 @@ struct Model::Impl {
                 // rc_drain flushes) - after a window's end, which waited for that stream, a no-op; kept as it was, so
                 // one GPU runs exactly the code it ran before.
                 if ((int) di == head_dev) {
-                    const cudaError_t update_sync = cudaStreamSynchronize(devs[di].st);
-                    if (update_sync != cudaSuccess) {
+                    std::string e;
+                    if (!sync_bounded(devs[di], "the expert tables' stream", e)) {
                         std::fprintf(stderr, "ds4: table-input predecessor sync: %s - the expert tables are unknown\n",
-                                     cudaGetErrorString(update_sync));
-                        std::abort();
+                                     e.c_str());
+                        // (the engine ends after this request, as for a layer device's fault)
+                        wait_wedged.store(true, std::memory_order_relaxed);
+                        return;
                     }
                     std::memcpy(rc_upd[di], u.data() + done * 2, (size_t) n * 16);
                     tab_set(rc_upd[di], n, devs[di].st);
@@ -14164,18 +14564,22 @@ struct Model::Impl {
                 // never got here). An input is overwritten only once the tab_set that last read it is done (its own
                 // event: a tick after a window finds it done; back-to-back drains wait for that one tab_set)
                 cudaError_t te = cudaSuccess;
+                std::string tab_err;
                 cudaEvent_t* ev = &tab_ev[di * kTabIn];
                 const int k = take_table_input(tab_next[di], kTabIn, [&](int i) {
                     te = cudaEventQuery(ev[i]);
                     return te == cudaSuccess ? 0 : te == cudaErrorNotReady ? 1 : -1;
                 }, [&](int i) {
-                    te = cudaEventSynchronize(ev[i]);
-                    return te == cudaSuccess;
+                    const bool ok = event_bounded(ev[i], "the expert tables' event", tab_err);
+                    te = ok ? cudaSuccess : cudaErrorNotReady;
+                    return ok;
                 });
                 if (k < 0) {
                     std::fprintf(stderr, "ds4: table-input predecessor wait: %s - the expert tables are unknown\n",
-                                 cudaGetErrorString(te));
-                    std::abort();
+                                 tab_err.empty() ? cudaGetErrorString(te) : tab_err.c_str());
+                    // (the engine ends after this request, as for a layer device's fault)
+                    wait_wedged.store(true, std::memory_order_relaxed);
+                    return;
                 }
                 unsigned long long* in = rc_upd[di] + (size_t) k * 2 * kRcUpd;
                 std::memcpy(in, u.data() + done * 2, (size_t) n * 16);
@@ -14468,6 +14872,7 @@ struct Model::Impl {
             l.sw_in = -1;
             --sw_inflight;
             ++st.swaps;
+            if (sw.xch) xch_finish(l, sw);
         }
     }
     // the next moves: per layer the hottest CPU-lane expert the windows used, in place of the coldest VRAM one (and of
@@ -14582,6 +14987,30 @@ struct Model::Impl {
     }
     bool settle_on() const { return settle_ms() > 0.0 && o.expert_cache && !cache_ths.empty(); }
     std::vector<uint32_t> prof_run0;   // (the profile before the run)
+    // DS4_SETTLE_POOL_PROMPT=<n> (with DS4_SETTLE_POOL; unset / 0: off): a prompt read's picks, scaled to n a layer in
+    // all, go into a heat of the pool's leg alone (pool_ph, halved at each read) - an expert the reads keep picking
+    // enters the helper's pool, where a light prompt row is computed in place instead of copied whole from its file.
+    // VRAM's exchanges never see it (raw prompt heat in VRAM's rule made the decode slower)
+    static double settle_pool_prompt() {
+        static const double v = std::max(0.0, (double) env_f("DS4_SETTLE_POOL_PROMPT", 0.0f));
+        return v;
+    }
+    void settle_learn_pool() {
+        if (prof_run0.size() != prof.size()) return;
+        for (Layer& l : L) {
+            if (l.mtp || l.heat.size() < (size_t) l.n_exp) continue;
+            if (l.pool_ph.size() != (size_t) l.n_exp) l.pool_ph.assign((size_t) l.n_exp, 0.0f);
+            const size_t o0 = (size_t) l.il * g.n_exp;
+            double sum = 0;
+            for (int e = 0; e < l.n_exp; ++e) sum += (double) (prof[o0 + (size_t) e] - prof_run0[o0 + (size_t) e]);
+            if (sum <= 0) continue;
+            const double sc = settle_pool_prompt() / sum;
+            for (int e = 0; e < l.n_exp; ++e) {
+                const uint32_t dn = prof[o0 + (size_t) e] - prof_run0[o0 + (size_t) e];
+                l.pool_ph[(size_t) e] = 0.5f * l.pool_ph[(size_t) e] + (float) (dn * sc);
+            }
+        }
+    }
     void settle_learn() {
         if (prof_run0.size() != prof.size()) return;
         for (Layer& l : L) {
@@ -14595,6 +15024,349 @@ struct Model::Impl {
             }
         }
     }
+    // DS4_SETTLE_IDLE_MS=<ms> (opt-in; unset / 0: off): while the server waits for a request (after this long without
+    // one), the experts the decode used lately move from the helper GPU's pool into VRAM - each layer's hottest pool
+    // expert in place of its coldest VRAM one, by the expert cache's heat (every decode pick counts, the helper's too;
+    // DS4_CACHE_MARGIN / _BONUS) - and the VRAM one takes the pool expert's place there.  The helper is decode's critical
+    // path where the GPUs wait for it; the placement the load took from the profile does not follow the work.  An
+    // exchange is a cache swap (the copy threads read `in` from the helper's pool into the spare slot) whose switch also
+    // takes `in` out of the helper's table and writes `out` from the VRAM slot it left into the pool place `in` leaves
+    // (xch_finish) - no model file is read, so no page cache is filled (DS4_CHECK_SWAPS still compares with the file) - on
+    // the engine thread while idle, nothing reading either table.  A request stops new exchanges at once; those under
+    // way are switched in before it starts (settle_idle_end).  Not bit for bit: an expert's sums differ in the last
+    // bits by where it runs.  The profile, and so the next load's placement, is not changed
+    static double settle_idle_quiet() {
+        static const double v = [] {
+            const char* e = ds4_env("DS4_SETTLE_IDLE_MS");
+            return e != nullptr ? std::max(0.0, std::atof(e)) : 0.0;
+        }();
+        return v;
+    }
+    bool settle_idle_on() const {
+        return settle_idle_quiet() > 0.0 && o.expert_cache && !cache_ths.empty() && file_experts && helper_id >= 0 &&
+               !helper_dead.load(std::memory_order_relaxed);
+    }
+    bool xch_layer(const Layer& l) const {   // (a trunk EXL3 layer of one class whose pool the helper reads by table)
+        return !l.mtp && l.helper_tab != nullptr && !l.helper.empty() && l.n_cls == 1 && l.lay.fmt != gg::kFmtMXFP4 &&
+               l.hr_n == 0 && l.rc_n == 0 && l.heat.size() >= (size_t) l.n_exp;
+    }
+    std::vector<uint8_t> xch_reg, xch_ref, xch_back;
+    uint8_t *xch_pin = nullptr, *xch_half = nullptr;   // (pinned: reads from device memory go into pinned buffers)
+    size_t xch_pin_n = 0;
+    int64_t xch_done = 0, xch_lost = 0, xch_said = 0;
+    int xch_inflight = 0;
+    double xch_t0 = 0;
+    // the pinned buffers big enough for a blob of l (and each member's part): false if they could not be had
+    bool xch_pins(const Layer& l) {
+        size_t need = l.blob;
+        for (int m = 0; m < l.nm; ++m) need = std::max(need, member(l, m).hblob);
+        if (xch_pin_n < need) {
+            if (xch_pin != nullptr) cudaFreeHost(xch_pin);
+            if (xch_half != nullptr) cudaFreeHost(xch_half);
+            xch_pin = xch_half = nullptr;
+            xch_pin_n = 0;
+            if (cudaHostAlloc((void**) &xch_pin, need, cudaHostAllocPortable) == cudaSuccess &&
+                cudaHostAlloc((void**) &xch_half, need, cudaHostAllocPortable) == cudaSuccess)
+                xch_pin_n = need;
+        }
+        return xch_pin_n >= need;
+    }
+    // DS4_SETTLE_POOL=1 (opt-in, with DS4_SETTLE_IDLE_MS; unset / 0: off): the idle settle's third leg.  Where VRAM and
+    // the helper's pool together do not hold every expert of a layer (a pool smaller than what VRAM leaves over: a
+    // larger quant, less RAM) the rest are read from the files by the CPU lane, at about 1.2 ms a pick, and which of
+    // them the pool holds is the profile's choice at load - only VRAM followed the work.  While idle, each layer's
+    // hottest expert on the files takes the pool place of its coldest pool expert, by the same heat and rule as the
+    // exchanges (DS4_CACHE_MARGIN / _BONUS), and that one goes back to its file (its CPU-lane parts are its file's
+    // pages already, as for every expert outside VRAM).  A move (pool_move) is synchronous on the engine thread: the
+    // expert's region read from its file (resident, mostly: the CPU lane just read it), repacked as the load filled the
+    // pool, written over the pool expert's blob once the helper's table lost that one, then the table gains the new
+    // one.  Nothing reads either table or that region meanwhile: no request runs (settle_idle_end), the helper is
+    // synchronized, and a layer with an exchange under way is left for a later step (its pool place is the copy's
+    // source).  Moves in a step stop once DS4_SETTLE_POOL_MS (8) have passed, so a request waits about that and one
+    // move at most.  Not bit for bit: an expert's sums on the helper and on the CPU lane differ in the last bits
+    static bool settle_pool_on() {
+        static const bool v = [] {
+            const char* e = ds4_env("DS4_SETTLE_POOL");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        return v;
+    }
+    static double settle_pool_ms() {
+        static const double v = [] {
+            const char* e = ds4_env("DS4_SETTLE_POOL_MS");
+            return e != nullptr ? std::max(0.5, std::atof(e)) : 8.0;
+        }();
+        return v;
+    }
+    std::vector<uint8_t> pool_reg;
+    int64_t pool_done = 0, pool_lost = 0, pool_said = 0;
+    // (the third leg, the engine thread, idle) `in` from its file into the pool place of `out`, which goes back to its
+    // file.  false: a CUDA step failed - helper_dead (the table and the pool may disagree: the CPU lane takes every
+    // pool pick from now on); a file read that failed changes nothing (true, counted in pool_lost)
+    bool pool_move(Layer& l, int in, int out) {
+        uint8_t* const region = l.helper[(size_t) out];
+        if (region == nullptr || !xch_pins(l)) return true;
+        pool_reg.resize(l.region_bytes[(size_t) in]);
+        const bool filed = in < (int) l.esplit.size() && l.esplit[(size_t) in]
+                               ? read_split(l, in, pool_reg.data())
+                               : pk.read_at(l.region_file[(size_t) in], l.region_off[(size_t) in],
+                                            l.region_bytes[(size_t) in], pool_reg.data());
+        if (!filed) {
+            ++pool_lost;
+            return true;
+        }
+        repack(l, in, pool_reg.data(), xch_pin);
+        int cur = 0;
+        cudaGetDevice(&cur);
+        const unsigned long long zero = 0ull, at = (unsigned long long) region;
+        bool ok = cudaSetDevice(helper_id) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess &&
+                  cudaMemcpy(l.helper_tab + out, &zero, 8, cudaMemcpyHostToDevice) == cudaSuccess;
+        l.helper[(size_t) out] = nullptr;   // (from here the helper never takes `out`: the CPU lane reads its file)
+        ok = ok && cudaMemcpy(region, xch_pin, l.blob, cudaMemcpyHostToDevice) == cudaSuccess;
+        if (ok && check_swaps) {   // (DS4_CHECK_SWAPS: the pool's new blob read back - into pinned memory - as written)
+            ok = cudaMemcpy(xch_half, region, l.blob, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                 pieces_equal(l, xch_half, xch_pin);
+            std::fprintf(stderr, "ds4 settle: layer %d expert %d from its file into the helper's pool, %d back to its "
+                                 "file: %s\n",
+                         l.il, in, out, ok ? "the pool's copy matches the model file" : "the pool's copy DIFFERS");
+        }
+        ok = ok && cudaMemcpy(l.helper_tab + in, &at, 8, cudaMemcpyHostToDevice) == cudaSuccess;
+        cudaSetDevice(cur);
+        if (!ok) {
+            (void) cudaGetLastError();
+            st.helper_dead = 1;
+            if (!helper_dead.exchange(true))
+                std::fprintf(stderr, "ds4: idle settle: moving expert %d from its file into the helper's pool failed - "
+                                     "the CPU lane takes its picks from now on\n", in);
+            return false;
+        }
+        l.helper[(size_t) in] = region;
+        ++pool_done;
+        return true;
+    }
+    // (the third leg) the moves of one step, the largest heat gain first, one a layer, until DS4_SETTLE_POOL_MS: true
+    // while any layer has one to make
+    bool settle_pool_step() {
+        struct Cand {
+            float gain;
+            int layer, in, out;
+        };
+        std::vector<Cand> c;
+        for (const Layer& l : L) {
+            if (!xch_layer(l) || l.swap_pending) continue;
+            int hot = -1, cold = -1;
+            const bool ph = l.pool_ph.size() == (size_t) l.n_exp;   // (DS4_SETTLE_POOL_PROMPT: + the reads' heat)
+            auto H = [&](int e) { return l.heat[(size_t) e] + (ph ? l.pool_ph[(size_t) e] : 0.0f); };
+            for (int e = 0; e < l.n_exp; ++e) {
+                const float h = H(e);
+                if (l.helper[(size_t) e] != nullptr) {
+                    if (cold < 0 || h < H(cold)) cold = e;
+                } else if (l.slot[(size_t) e] < 0 && !held_out(l, e) && (hot < 0 || h > H(hot))) {
+                    hot = e;
+                }
+            }
+            if (hot >= 0 && cold >= 0 && H(hot) > H(cold) * c_margin + c_bonus)
+                c.push_back({H(hot) - H(cold), l.il, hot, cold});
+        }
+        std::sort(c.begin(), c.end(), [](const Cand& a, const Cand& b) { return a.gain > b.gain; });
+        const double t0 = now_ms();
+        int made = 0;   // (none made - every read failed: no more this quiet spell, rather than trying again and again)
+        for (const Cand& x : c) {
+            if (now_ms() - t0 >= settle_pool_ms() || helper_dead.load(std::memory_order_relaxed)) break;
+            const int64_t d0 = pool_done;
+            if (!pool_move(L[(size_t) x.layer], x.in, x.out)) break;
+            made += pool_done != d0;
+        }
+        return made > 0;
+    }
+    // the three pieces of each matrix of two blobs equal (what the swap checks compare; the rest is padding)
+    static bool pieces_equal(const Layer& l, const uint8_t* a, const uint8_t* b) {
+        for (int r = 0; r < 3; ++r)
+            if (std::memcmp(a + l.lay.trellis[r], b + l.lay.trellis[r], l.piece_bytes[r][0]) != 0 ||
+                std::memcmp(a + l.lay.suh[r], b + l.lay.suh[r], l.piece_bytes[r][1]) != 0 ||
+                std::memcmp(a + l.lay.svh[r], b + l.lay.svh[r], l.piece_bytes[r][2]) != 0)
+                return false;
+        return true;
+    }
+    // `out`'s blob out of the slot it just left (the layer's spare now: nothing writes it before the next swap is
+    // queued, after this) - each member's part joined, as the swap checks join them
+    bool vram_blob(const Layer& l, int slot, uint8_t* blob) {
+        bool ok = true;
+        if (l.nm == 1) {
+            ok = cudaSetDevice(devs[(size_t) l.dev].id) == cudaSuccess &&
+                 cudaMemcpy(blob, sat(l, l, slot, l.blob), l.blob, cudaMemcpyDeviceToHost) == cudaSuccess;
+        } else {
+            for (int m = 0; m < l.nm && ok; ++m) {
+                const Layer& x = member(l, m);
+                ok = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess &&
+                     cudaMemcpy(xch_half, sat(l, x, slot, x.hblob), x.hblob, cudaMemcpyDeviceToHost) == cudaSuccess;
+                if (ok) half_to_blob(l, xch_half, m, blob);
+            }
+        }
+        return ok;
+    }
+    // the exchange's pool side, after the switch put `in` in VRAM and `out` on its file - only while the server is idle
+    // (settle_idle_end switches every exchange in before a request starts): the helper's table loses `in`, `out`'s blob
+    // (from the VRAM slot it left - no file read, no page cache) goes where `in`'s lay, the table gains `out` there.
+    // The helper idle (nothing queued, nothing on its streams: synchronized first), nobody reads the pool or its table.
+    // DS4_CHECK_SWAPS: the pool's new bytes read back against what was written and against the model file's pieces
+    void xch_finish(Layer& l, const Swap& sw) {
+        --xch_inflight;
+        uint8_t* const region = l.helper[(size_t) sw.in];
+        if (region == nullptr) {   // (not the pool's any more: the VRAM side alone)
+            ++xch_lost;
+            return;
+        }
+        const int e = sw.out;
+        int cur = 0;
+        cudaGetDevice(&cur);
+        bool ok = xch_pins(l) && vram_blob(l, l.spare_vram, xch_pin);
+        const unsigned long long zero = 0ull, at = (unsigned long long) region;
+        ok = ok && cudaSetDevice(helper_id) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess &&
+             cudaMemcpy(l.helper_tab + sw.in, &zero, 8, cudaMemcpyHostToDevice) == cudaSuccess;
+        l.helper[(size_t) sw.in] = nullptr;   // (from here the helper never takes `in`: VRAM has it)
+        ok = ok && cudaMemcpy(region, xch_pin, l.blob, cudaMemcpyHostToDevice) == cudaSuccess;
+        if (ok && check_swaps) {   // (DS4_CHECK_SWAPS: the pool's new blob read back, and against the model file)
+            xch_back.resize(l.blob);
+            xch_ref.resize(l.blob);
+            xch_reg.resize(l.region_bytes[(size_t) e]);
+            const bool rd = cudaMemcpy(xch_back.data(), region, l.blob, cudaMemcpyDeviceToHost) == cudaSuccess;
+            const bool written = rd && std::memcmp(xch_back.data(), xch_pin, l.blob) == 0;
+            const bool filed = (e < (int) l.esplit.size() && l.esplit[(size_t) e]
+                                    ? read_split(l, e, xch_reg.data())
+                                    : pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e],
+                                                 l.region_bytes[(size_t) e], xch_reg.data()));
+            if (filed) repack(l, e, xch_reg.data(), xch_ref.data());
+            const bool file_ok = rd && filed && pieces_equal(l, xch_back.data(), xch_ref.data());
+            ok = written && file_ok;
+            std::fprintf(stderr, "ds4 settle: layer %d expert %d into VRAM, %d into the helper's pool: %s\n", l.il, sw.in,
+                         sw.out, ok ? "the pool's copy matches the model file" : "the pool's copy DIFFERS");
+        }
+        ok = ok && cudaMemcpy(l.helper_tab + sw.out, &at, 8, cudaMemcpyHostToDevice) == cudaSuccess;
+        cudaSetDevice(cur);
+        if (!ok) {   // (the table and the pool may disagree: the CPU lane takes every pool pick from now on)
+            (void) cudaGetLastError();
+            st.helper_dead = 1;
+            if (!helper_dead.exchange(true))
+                std::fprintf(stderr, "ds4: idle settle: moving expert %d into the helper's pool failed - the CPU lane "
+                                     "takes its picks from now on\n", e);
+            return;
+        }
+        l.helper[(size_t) sw.out] = region;
+        ++xch_done;
+        if (check_swaps) {   // (DS4_CHECK_SWAPS: the helper's table on the device as the host's, no expert in both)
+            std::vector<unsigned long long> t((size_t) l.n_exp);
+            cudaGetDevice(&cur);
+            const bool rd = cudaSetDevice(helper_id) == cudaSuccess &&
+                            cudaMemcpy(t.data(), l.helper_tab, t.size() * 8, cudaMemcpyDeviceToHost) == cudaSuccess;
+            cudaSetDevice(cur);
+            int diff = 0, both = 0, held = 0;
+            for (int x = 0; x < l.n_exp; ++x) {
+                diff += !rd || t[(size_t) x] != (unsigned long long) l.helper[(size_t) x];
+                both += l.slot[(size_t) x] >= 0 && l.helper[(size_t) x] != nullptr;
+                held += l.helper[(size_t) x] != nullptr;
+            }
+            std::fprintf(stderr, "ds4 settle: layer %d: the helper's table %s the host's (%d entries differ), %d experts "
+                                 "in VRAM and the pool, %d in the pool\n",
+                         l.il, diff == 0 ? "matches" : "DIFFERS from", diff, both, held);
+        }
+    }
+    // (the engine thread, idle) the exchanges that landed switched in, the next ones queued: true while any is under way
+    bool settle_idle_step() {
+        if (!settle_idle_on()) return false;
+        if (xch_t0 == 0) xch_t0 = now_ms();
+        tick_begin();
+        cache_switch();
+        tick_flush();
+        bool more = sw_inflight > 0;
+        if (!lend_held.load(std::memory_order_relaxed) && !lent && !helper_dead.load(std::memory_order_relaxed)) {
+            struct Cand {
+                float gain;
+                int layer, in, out;
+            };
+            std::vector<Cand> c;
+            for (const Layer& l : L) {
+                if (!xch_layer(l) || l.spare_vram < 0 || l.swap_pending) continue;
+                int hot = -1, cold = -1;
+                for (int e = 0; e < l.n_exp; ++e) {
+                    const float h = l.heat[(size_t) e];
+                    if (l.slot[(size_t) e] < 0) {
+                        if (l.helper[(size_t) e] != nullptr && e != l.sw_in && (hot < 0 || h > l.heat[(size_t) hot])) hot = e;
+                    } else if (!held_out(l, e) && (cold < 0 || h < l.heat[(size_t) cold])) {
+                        cold = e;
+                    }
+                }
+                if (hot >= 0 && cold >= 0 && l.heat[(size_t) hot] > l.heat[(size_t) cold] * c_margin + c_bonus)
+                    c.push_back({l.heat[(size_t) hot] - l.heat[(size_t) cold], l.il, hot, cold});
+            }
+            std::sort(c.begin(), c.end(), [](const Cand& a, const Cand& b) { return a.gain > b.gain; });
+            for (const Cand& x : c) {
+                if (sw_inflight >= c_inflight) break;
+                Layer& l = L[(size_t) x.layer];
+                l.swap_pending = true;
+                l.sw_in = x.in;
+                ++sw_inflight;
+                Swap sw{l.il, x.in, x.out};
+                sw.win = win_now.load(std::memory_order_relaxed);
+                sw.xch = true;
+                sw.pool = l.helper[(size_t) x.in];
+                ++xch_inflight;
+                {
+                    std::lock_guard<std::mutex> lk(sw_mu);
+                    sw_queue.push_back(sw);
+                }
+                more = true;
+            }
+            if (!c.empty()) sw_cv.notify_all();
+            if (settle_pool_on() && settle_pool_step()) more = true;   // (DS4_SETTLE_POOL: the files' leg)
+        }
+        if (!more && xch_t0 > 0) {   // (a quiet spell's work done: one line)
+            if (xch_done != xch_said)
+                std::fprintf(stderr, "ds4: idle settle: %lld experts moved from the helper's pool into VRAM in %.0f ms "
+                                     "(%lld in all, DS4_SETTLE_IDLE_MS)\n",
+                             (long long) (xch_done - xch_said), now_ms() - xch_t0, (long long) xch_done);
+            pool_said_line();
+            xch_said = xch_done;
+            xch_t0 = 0;
+        }
+        return more;
+    }
+    void pool_said_line() {   // (DS4_SETTLE_POOL: the spell's moves from the files, one line)
+        if (pool_done == pool_said) return;
+        std::fprintf(stderr, "ds4: idle settle: %lld experts moved from the files into the helper's pool in %.0f ms "
+                             "(%lld in all, %lld reads failed, DS4_SETTLE_POOL)\n",
+                     (long long) (pool_done - pool_said), now_ms() - xch_t0, (long long) pool_done,
+                     (long long) pool_lost);
+        pool_said = pool_done;
+    }
+
+    // before a request: the exchanges under way waited for and switched in while still idle (a few ms at most)
+    void settle_idle_end() {
+        if (xch_inflight <= 0) {
+            if (settle_pool_on() && xch_t0 > 0) {   // (DS4_SETTLE_POOL keeps a spell going with no exchange under
+                if (xch_done != xch_said)              //  way: the spell's lines and its clock end here)
+                    std::fprintf(stderr, "ds4: idle settle: %lld experts moved from the helper's pool into VRAM in %.0f "
+                                         "ms (%lld in all, DS4_SETTLE_IDLE_MS)\n",
+                                 (long long) (xch_done - xch_said), now_ms() - xch_t0, (long long) xch_done);
+                pool_said_line();
+                xch_said = xch_done;
+                xch_t0 = 0;
+                return;
+            }
+            pool_said_line();   // (the files' leg has nothing under way: its moves are synchronous)
+            return;
+        }
+        cache_drain();
+        xch_inflight = 0;   // (every swap reaches the switch: none is under way now)
+        if (xch_t0 > 0 && xch_done != xch_said)
+            std::fprintf(stderr, "ds4: idle settle: %lld experts moved from the helper's pool into VRAM in %.0f ms (%lld "
+                                 "in all, DS4_SETTLE_IDLE_MS)\n",
+                         (long long) (xch_done - xch_said), now_ms() - xch_t0, (long long) xch_done);
+        pool_said_line();
+        xch_said = xch_done;
+        xch_t0 = 0;
+    }
+
     void cache_settle() {
         const double t0 = now_ms();
         const int64_t s0 = st.swaps;
@@ -21306,6 +22078,7 @@ struct Model::Impl {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         Chunk& c = *chunks[(size_t) l.dev];
+        c.light = nullptr;   // (DS4_PROMPT_LIGHT: set for its routed layer's sets only)
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
         prof_mark(d, 0, true);
@@ -21771,9 +22544,11 @@ struct Model::Impl {
         }
         if (mi == 0) {   // the profile (the CPU lane's experts: by the plan's order)
             uint32_t* pr = prof.data() + (size_t) l.il * g.n_exp;
+            const float pw = profile_prefill_w();
             for (int e = 0; e < l.n_exp; ++e) {
                 const int v = L0.vs_pin[e];
-                pr[e] += (uint32_t) (b[(size_t) v + 1] - b[(size_t) v]);
+                const uint32_t n = (uint32_t) (b[(size_t) v + 1] - b[(size_t) v]);
+                pr[e] += pw == 1.0f ? n : (uint32_t) std::lround(pw * (float) n);
             }
             st.experts += (int64_t) T * l.k_exp;
             if (c.flow && wp.k + 1 == (int) c.fl_T.size()) {   // (a run's last chunk: its last rows' picks, warm_after)
@@ -21809,13 +22584,40 @@ struct Model::Impl {
         // the streamed experts as their batches arrive (each batch's slots freed for the copies at once), the VRAM ones
         // in shares between them (the device works while the copies run)
         const int di = l.dev, P = Chunk::kParts;
+        // (DS4_PROMPT_LIGHT=R) the streamed experts at most R of the chunk's rows picked, from the helper's pool: the
+        // helper computes them instead of the members copying them over their links - every member drops them from its
+        // copies and sets alike (the same routing, the same choice), the lead sends their rows and adds the sums
+        std::vector<char> lmask;
+        std::vector<int> lv;   // their virtual slots, in slot order
+        if (light_ok(L0) && S.skips(wp.k) && !S.spec(wp.k) && !xsum) {
+            const int R = prompt_light_for(T), cap = light_cap();
+            int rows = 0;
+            for (size_t j = 0; j < L0.host_list.size(); ++j) {
+                const int v = L0.pv_n + (int) j, n = b[(size_t) v + 1] - b[(size_t) v];
+                if (n <= 0 || n > R || x3_pool(L0, L0.host_list[j]) == nullptr) continue;
+                if (rows + n > cap) break;
+                lv.push_back(v);
+                rows += n;
+            }
+            if (!lv.empty()) {
+                lmask.assign((size_t) n_vs, 0);
+                for (const int v : lv) lmask[(size_t) v] = 1;
+                S.light_n += lv.size();
+                S.light_rows += (size_t) rows;
+            }
+        }
+        const bool lt_sent = !lv.empty() && mi == 0;
+        if (lt_sent && !light_send(d, c, L0, lv, b, T, err)) return false;
         if (S.skips(wp.k)) {
             S.routed_layer = L0.il;
             S.routed_chunk = wp.k;
             S.routed_bounds = b;
-            ra_publish(S, L0, wp.k, b);
+            S.light = lmask;
+            ra_publish(S, L0, wp.k, b, lmask);
             if (!copy_ahead(d, c, S, di, err)) return false;
         }
+        c.light = lmask.empty() ? nullptr : lmask.data();
+        c.light_n = n_vs;
         int nb = 0;
         for (size_t q = S.kp; q < S.b.size() && S.b[q].il == L0.il && S.b[q].k == wp.k; ++q) ++nb;
         int v_done = 0;
@@ -21841,6 +22643,15 @@ struct Model::Impl {
             v_done = v_to;
         }
         if (!run_vram(d, c, L0, l, l, b.data(), v_done, L0.pv_n, T, err)) return false;
+        c.light = nullptr;
+        if (lt_sent) {   // (the helper's sums into the lead's before the group's all-reduce)
+            if (cudaEventSynchronize(c.lt_h) != cudaSuccess || helper_dead.load()) {
+                err = "the helper's light experts of layer " + std::to_string(L0.il) + " failed (DS4_PROMPT_LIGHT)";
+                return false;
+            }
+            if (c.lt_f16) light_add16(c.acc, c.lt_hy16, c.lt_dlidx, c.pos, c.rw, T, l.k_exp, D, s);
+            else light_add(c.acc, c.lt_hy, c.lt_dlidx, c.pos, c.rw, T, l.k_exp, D, s);
+        }
         if (hp_ran && !hp_join(*stage, d, c, T, err)) return false;
         if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s);
         if (nm > 1) chunk_allreduce(d, c, ab, mi, T * D, s);
@@ -22652,6 +23463,15 @@ struct Model::Impl {
                                  "of the helper's pool%s\n",
                          devs[(size_t) di].id, S.copied, S.skipped, S.pooled,
                          flow_check_now && S.pooled > 0 ? " (DS4_FLOW_HELPER_CHECK: each compared with the files)" : "");
+        if (!c.flow && S.light_n > 0)
+            std::fprintf(stderr, "ds4 prompt batches, CUDA%d: %zu light experts (%zu rows) computed on the helper, not "
+                                 "copied (DS4_PROMPT_LIGHT=%d)\n",
+                         devs[(size_t) di].id, S.light_n, S.light_rows, prompt_light());
+        if (!c.flow && S.copied > 0 && std::getenv("DS4_FLOW_STATS") != nullptr)
+            std::fprintf(stderr, "ds4 prompt batches, CUDA%d: copied experts by rows each: 1:%zu 2:%zu 3-4:%zu 5-8:%zu "
+                                 "9-16:%zu 17-32:%zu 33-64:%zu 65+:%zu\n",
+                         devs[(size_t) di].id, S.rows_hist[0], S.rows_hist[1], S.rows_hist[2], S.rows_hist[3],
+                         S.rows_hist[4], S.rows_hist[5], S.rows_hist[6], S.rows_hist[7]);
         return true;
     }
 
@@ -23230,7 +24050,10 @@ struct Model::Impl {
         }
         static const bool check = std::getenv("DS4_CHECK_LEND") != nullptr;
         x3_check.clear();
-        if (check && x3)   // (an EXL3 lender's tail slots as they are, before the room is cleared: borrow_end compares)
+        // (an EXL3 lender's tail slots as they are, before the room is cleared: borrow_end compares - a lender whose
+        //  experts are copies in RAM; in place the files are the reference, borrow_end compares each part with its
+        //  file, and the whole tail's copy - 14.5 GB on 2x RX 7900 XTX at chunk 32768 - would take the host's RAM)
+        if (check && x3 && !file_experts)
             for (const Layer& l : L) {
                 if (l.mtp || l.n_main >= l.n_slots || l.lay.fmt == gg::kFmtMXFP4) continue;
                 for (int e = 0; e < l.n_exp; ++e) {
@@ -23332,13 +24155,20 @@ struct Model::Impl {
         };
         std::vector<Rng> rg;
         for (const Layer& l : L) {
-            if (l.mtp || l.pv_n >= l.n_slots || l.lay.fmt != gg::kFmtMXFP4) continue;
+            if (l.mtp || l.pv_n >= l.n_slots || (l.lay.fmt != gg::kFmtMXFP4 && !file_experts)) continue;
             for (int e = 0; e < l.n_exp; ++e)
                 if (l.slot[(size_t) e] >= l.pv_n &&
-                    !(lc_arena != nullptr && l.nm == 1 && !l.lent_copy.empty() && l.lent_copy[(size_t) e] >= 0))
+                    !(lc_arena != nullptr && l.nm == 1 && !l.lent_copy.empty() && l.lent_copy[(size_t) e] >= 0)) {
+                    if (l.lay.fmt != gg::kFmtMXFP4) {   // (an EXL3 lender in place: its file region; across two: none)
+                        if (!(e < (int) l.esplit.size() && l.esplit[(size_t) e]))
+                            rg.push_back({pk.fds[(size_t) l.region_file[(size_t) e]], l.region_off[(size_t) e],
+                                          (uint64_t) l.region_bytes[(size_t) e]});
+                        continue;
+                    }
                     for (int r = 0; r < 3; ++r)   // (DS4_LENT_RAM_GB: one with a RAM copy goes back from it, not read)
                         rg.push_back({pk.fds[(size_t) l.mx_file[r]], l.mx_off[r] + (uint64_t) e * l.mx_stride[r],
                                       (uint64_t) mx_part_bytes(l, r)});
+                }
         }
         uint64_t total = 0;
         for (const Rng& x : rg) total += x.n;
@@ -23442,6 +24272,27 @@ struct Model::Impl {
         held_list.clear();
         lend_held.store(false, std::memory_order_relaxed);
     }
+    // (DS4_CHECK_LEND, an EXL3 lender) each lent slot part against its bytes before the lend (borrow_begin's x3_check)
+    void x3_check_compare() {
+        size_t n_diff = 0;
+        for (const LentCheck& k : x3_check) {
+            const Layer& l = L[(size_t) k.layer];
+            const Layer& x = member(l, k.m);
+            std::vector<uint8_t> now(k.bytes.size());
+            cudaSetDevice(devs[(size_t) x.dev].id);
+            cudaMemcpy(now.data(), sat(l, x, k.slot, unit(x)), now.size(), cudaMemcpyDeviceToHost);
+            const bool moved = l.slot[(size_t) k.e] != k.slot;
+            if (moved || now != k.bytes) {
+                if (n_diff < 8)
+                    std::fprintf(stderr, "ds4 DS4_CHECK_LEND: layer %d expert %d slot %d member %d: %s\n", l.il, k.e,
+                                 k.slot, k.m, moved ? "moved" : "bytes differ from before the lend");
+                ++n_diff;
+            }
+        }
+        if (!x3_check.empty())
+            std::fprintf(stderr, "ds4 DS4_CHECK_LEND: %zu lent slot parts, %zu not as before\n", x3_check.size(), n_diff);
+        x3_check.clear();
+    }
     // after the run (every device done with its buffers): the experts under them read back into their slots, in file
     // order by a few threads - one that cannot be read leaves VRAM for the CPU lane (the decode finds every other one
     // where it was).  false: DS4_CHECK_LEND found a part read back different from the file - those experts went to the
@@ -23493,7 +24344,8 @@ struct Model::Impl {
             if (!ok) lend_broken = true;
             return ok;
         }
-        if (L[(size_t) jobs[0].layer].lay.fmt != gg::kFmtMXFP4) {   // (DS4_EXL3_LEND) the cache's experts, from RAM
+        if (L[(size_t) jobs[0].layer].lay.fmt != gg::kFmtMXFP4 && !file_experts) {   // (DS4_EXL3_LEND) the cache's
+                                                                                       //  experts, from RAM
             const double t0 = now_ms();
             std::string e2;
             for (size_t i = 0; i < jobs.size() && !broken; ++i) {
@@ -23524,24 +24376,7 @@ struct Model::Impl {
             }
             st.lent_back += (int64_t) jobs.size();
             st.lent_back_ms += now_ms() - t0;
-            size_t n_diff = 0;
-            for (const LentCheck& k : x3_check) {   // (DS4_CHECK_LEND)
-                const Layer& l = L[(size_t) k.layer];
-                const Layer& x = member(l, k.m);
-                std::vector<uint8_t> now(k.bytes.size());
-                cudaSetDevice(devs[(size_t) x.dev].id);
-                cudaMemcpy(now.data(), sat(l, x, k.slot, unit(x)), now.size(), cudaMemcpyDeviceToHost);
-                const bool moved = l.slot[(size_t) k.e] != k.slot;
-                if (moved || now != k.bytes) {
-                    if (n_diff < 8)
-                        std::fprintf(stderr, "ds4 DS4_CHECK_LEND: layer %d expert %d slot %d member %d: %s\n", l.il, k.e,
-                                     k.slot, k.m, moved ? "moved" : "bytes differ from before the lend");
-                    ++n_diff;
-                }
-            }
-            if (!x3_check.empty())
-                std::fprintf(stderr, "ds4 DS4_CHECK_LEND: %zu lent slot parts, %zu not as before\n", x3_check.size(), n_diff);
-            x3_check.clear();
+            x3_check_compare();
             return true;
         }
         // (DS4_LENT_RAM_GB) those with a RAM copy: DMA'd back on their devices' streams, nothing read; the rest as before
@@ -23618,10 +24453,14 @@ struct Model::Impl {
                 return true;
             }
         }
-        std::sort(jobs.begin(), jobs.end(), [&](const Job& a, const Job& b) {
+        std::sort(jobs.begin(), jobs.end(), [&](const Job& a, const Job& b) {   // (file order; an EXL3 expert's region)
             const Layer &la = L[(size_t) a.layer], &lb = L[(size_t) b.layer];
-            if (la.mx_file[0] != lb.mx_file[0]) return la.mx_file[0] < lb.mx_file[0];
-            return la.mx_off[0] + (uint64_t) a.e * la.mx_stride[0] < lb.mx_off[0] + (uint64_t) b.e * lb.mx_stride[0];
+            const bool xa = la.lay.fmt != gg::kFmtMXFP4, xb = lb.lay.fmt != gg::kFmtMXFP4;
+            const int fa = xa ? la.region_file[(size_t) a.e] : la.mx_file[0],
+                      fb = xb ? lb.region_file[(size_t) b.e] : lb.mx_file[0];
+            if (fa != fb) return fa < fb;
+            return (xa ? la.region_off[(size_t) a.e] : la.mx_off[0] + (uint64_t) a.e * la.mx_stride[0]) <
+                   (xb ? lb.region_off[(size_t) b.e] : lb.mx_off[0] + (uint64_t) b.e * lb.mx_stride[0]);
         });
         const double t0 = now_ms();
         if (rf_bytes == 0)
@@ -23654,7 +24493,7 @@ struct Model::Impl {
         for (int t = 0; t < (int) n_th; ++t)
             th.emplace_back([&, t] {
                 uint8_t* stage = rf_stage[(size_t) t];
-                std::vector<uint8_t> back;
+                std::vector<uint8_t> back, region;   // (region: an EXL3 expert's, read_blob_file's scratch)
                 for (;;) {
                     const size_t i = next.fetch_add(1);
                     if (i >= jobs.size()) break;
@@ -23662,7 +24501,7 @@ struct Model::Impl {
                     const int e = jobs[i].e;
                     if (l.nm > 1) {   // (DS4_TP_BORROW) each member its part
                         uint8_t* half = rf_half[(size_t) t];
-                        bool ok = l.blob <= rf_bytes && read_mx_file(l, e, stage), same = true;
+                        bool ok = l.blob <= rf_bytes && read_blob_file(l, e, stage, region), same = true;
                         const bool read = ok;   // (a read that fails: the CPU lane takes it - the file has it)
                         for (int m = 0; m < l.nm && ok; ++m) {
                             const Layer& x = member(l, m);
@@ -23684,13 +24523,10 @@ struct Model::Impl {
                             }
                         }
                         bad[i] = !read || !ok || !same;   // (a part that differs: to the CPU lane, as a failed read)
-                        if (ok && same)   // (one copy of it: in VRAM again)
-                            for (int r = 0; r < 3; ++r)
-                                os::advise(pk.fds[(size_t) l.mx_file[r]], l.mx_off[r] + (uint64_t) e * l.mx_stride[r],
-                                           mx_part_bytes(l, r), false);
+                        if (ok && same) drop_file_pages(l, e);   // (one copy of it: in VRAM again)
                         continue;
                     }
-                    const bool read = l.blob <= rf_bytes && read_mx_file(l, e, stage, cached);
+                    const bool read = l.blob <= rf_bytes && read_blob_file(l, e, stage, region, cached);
                     const bool put = read && cudaSetDevice(devs[(size_t) l.dev].id) == cudaSuccess &&
                                      cudaMemcpy(sat(l, l, l.slot[(size_t) e], l.blob), stage, l.blob,
                                                 cudaMemcpyHostToDevice) == cudaSuccess;
@@ -23706,10 +24542,7 @@ struct Model::Impl {
                             bad[i] = 1;   // (to the CPU lane, as a failed read)
                         }
                     }
-                    if (!bad[i])   // (one copy of it: in VRAM again)
-                        for (int r = 0; r < 3; ++r)
-                            os::advise(pk.fds[(size_t) l.mx_file[r]], l.mx_off[r] + (uint64_t) e * l.mx_stride[r],
-                                       mx_part_bytes(l, r), false);
+                    if (!bad[i]) drop_file_pages(l, e);   // (one copy of it: in VRAM again)
                 }
             });
         for (auto& t : th) t.join();
@@ -23727,7 +24560,8 @@ struct Model::Impl {
             }
             ++n_bad;   // (to the CPU lane: the file has it)
             l.slot[(size_t) e] = -1;
-            l.host[(size_t) e] = (uint8_t*) mx_mat(l, e, 0);
+            if (l.lay.fmt == gg::kFmtMXFP4) l.host[(size_t) e] = (uint8_t*) mx_mat(l, e, 0);
+            else l.host[(size_t) e] = l.hh[(size_t) e][0] = file_part(l, e);   // (an EXL3 expert in place: as the load)
             --l.n_vram;
             const unsigned long long zero = 0;
             for (int m = 0; m < l.nm; ++m) {   // (a group's: every member's table - DS4_TP_BORROW)
@@ -24186,7 +25020,8 @@ struct Model::Impl {
         warm_end();   // (the last prompt's warm-up: this one streams what it needs)
         // (DS4_SETTLE_MS: the profile's counts before the run - what the run picked is the difference)
         const bool settle = settle_on();
-        if (settle) prof_run0 = prof;
+        const bool pool_learn = !settle && settle_pool_on() && settle_pool_prompt() > 0;   // (DS4_SETTLE_POOL_PROMPT)
+        if (settle || pool_learn) prof_run0 = prof;
         // (a prompt read in parts that kept its room: its next part finds it lent already - the same plan, the same
         //  chunk; any other run hands it back first)
         const bool cont = lend_held.load(std::memory_order_relaxed) && whole != nullptr && sq_bound == held_seq &&
@@ -24594,6 +25429,7 @@ struct Model::Impl {
         st.tokens += took;
         const double trc_head = now_ms();
         if (settle) settle_learn();
+        else if (pool_learn) settle_learn_pool();
         cache_tick(took);
         const double trc_tick = now_ms();
         // (a part with more to come: the next part reads on, and the last one seeds the drafter - its last chunk's
@@ -24799,6 +25635,74 @@ struct Model::Impl {
         return true;
     }
 
+    // (a host wait on a driver that never completes must fail the request, not wedge the engine: this sync polls an
+    //  event against a deadline.  MAYA_DS4_WAIT_S sets it in seconds, 120 by default; 0 waits as before.  A timed-out
+    //  step leaves that stream holding work, so the process cannot be trusted any more: wait_wedged makes Model::broken
+    //  report it, and the serve loop ends the engine after the request's error (exit 3), as for a layer device's fault)
+    int wait_s() const {
+        static const int v = wait_timeout_s(ds4_env("MAYA_DS4_WAIT_S"));
+        return v;
+    }
+    bool sync_bounded(Dev& d, const char* what, std::string& err) {
+        const int secs = wait_s();
+        if (secs <= 0) { CK(cudaStreamSynchronize(d.st)); return true; }
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventRecord(ev, d.st) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (ev != nullptr) cudaEventDestroy(ev);
+            CK(cudaStreamSynchronize(d.st));   // (no event at hand: the old wait, never a refused request)
+            return true;
+        }
+        const double t0 = now_ms();
+        for (;;) {
+            const cudaError_t q = cudaEventQuery(ev);
+            if (q == cudaSuccess) break;
+            if (q != cudaErrorNotReady) {
+                err = std::string(what) + ": " + cudaGetErrorString(q);
+                (void) cudaGetLastError();
+                cudaEventDestroy(ev);
+                return false;
+            }
+            const double el = now_ms() - t0;
+            if (wait_expired(el, secs)) {
+                err = std::string(what) + " did not complete within " + std::to_string(secs) +
+                      " s - a GPU completion never arrived";
+                wait_wedged.store(true, std::memory_order_relaxed);
+                cudaEventDestroy(ev);
+                return false;
+            }
+            if (el < 100.0) std::this_thread::sleep_for(std::chrono::microseconds(100));
+            else std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        cudaEventDestroy(ev);
+        return true;
+    }
+    // (the same bounded wait for an event: flow_layer's staging copy and the expert tables' tick wait on one)
+    bool event_bounded(cudaEvent_t ev, const char* what, std::string& err) {
+        const int secs = wait_s();
+        if (secs <= 0) { CK(cudaEventSynchronize(ev)); return true; }
+        const double t0 = now_ms();
+        for (;;) {
+            const cudaError_t q = cudaEventQuery(ev);
+            if (q == cudaSuccess) return true;
+            if (q != cudaErrorNotReady) {
+                err = std::string(what) + ": " + cudaGetErrorString(q);
+                (void) cudaGetLastError();
+                return false;
+            }
+            const double el = now_ms() - t0;
+            if (wait_expired(el, secs)) {
+                err = std::string(what) + " did not complete within " + std::to_string(secs) +
+                      " s - a GPU completion never arrived";
+                wait_wedged.store(true, std::memory_order_relaxed);
+                return false;
+            }
+            if (el < 100.0) std::this_thread::sleep_for(std::chrono::microseconds(100));
+            else std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+
     bool forward(const int* tk, int T, int logits_rows, std::string& err, int seed_rows = -1) {
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (peer_ar_failed.load(std::memory_order_relaxed)) {
@@ -24868,7 +25772,7 @@ struct Model::Impl {
         Dev& d = devs[(size_t) head_dev];
         cudaSetDevice(d.id);
         const double th = now_ms();
-        CK(cudaStreamSynchronize(d.st));
+        if (!sync_bounded(d, "the head's stream", err)) return false;
         st.head_ms += now_ms() - th;
         prof_collect(false);
         pos += T;
@@ -26874,7 +27778,7 @@ struct Model::Impl {
         bool ap = false;   // (DS4_AR_POST: hc_post done in the all-reduce)
         if (nm > 1) {
             // (DS4_HIP_PEER_AR_DECODE: a window the peer pool takes goes there - its kernel sums alone, hc_post below)
-            if (ar_post && !hs && (d.abl_r == nullptr || abl_on.empty()) && !window_peer(d, T * D)) {
+            if (ar_post && !hs && !ablate_active(d, T, wp) && !window_peer(d, T * D)) {
                 HcPost hp;
                 hp.res = d.h;
                 hp.post = d.a_post;
@@ -27176,7 +28080,7 @@ struct Model::Impl {
             }
             // (DS4_LATE_POST: the add and hc_post in one launch - no hc_side, no ablation)
             bool lp = false;
-            if (late && late_post_on && !hs && (d.abl_r == nullptr || abl_on.empty())) {
+            if (late && late_post_on && !hs && !ablate_active(d, T, wp)) {
                 HcPost hp;
                 hp.res = d.h;
                 hp.post = d.f_post;
@@ -28095,7 +28999,18 @@ struct Model::Impl {
             write(o.profile_out, run);
         }
         if (o.profile.empty() || o.profile_readonly) return;
-        write(o.profile, all);
+        const double hl = profile_halflife_h();
+        if (hl <= 0.0 || prof_load.size() != all.size()) {
+            write(o.profile, all);
+            return;
+        }
+        // (DS4_PROFILE_HALFLIFE_H) what the profile held at the load, halved every that many hours since; this run's
+        // counts whole (the host's and the devices', issue #501)
+        const double f = std::pow(0.5, (now_ms() - prof_t0) / 3.6e6 / hl);
+        std::vector<uint32_t> v(all.size());
+        for (size_t i = 0; i < all.size(); ++i)
+            v[i] = (uint32_t) std::llround(f * prof_load[i]) + (all[i] - prof_load[i]);
+        write(o.profile, v);
     }
     // a host-free layer's device counts (route_publish's count): layer il's row of the device's rcnt
     unsigned* dev_count(Dev& d, int il) const {
@@ -28684,6 +29599,10 @@ unsigned Model::graphs_windows() const {
 #endif
 }
 void Model::save_profile() const { p_->save_profile(); }
+bool Model::settle_idle_on() const { return p_->settle_idle_on(); }
+double Model::settle_idle_quiet_ms() const { return p_->settle_idle_quiet(); }
+bool Model::settle_idle_step() { return p_->settle_idle_step(); }
+void Model::settle_idle_end() { p_->settle_idle_end(); }
 const Stats& Model::stats() const { return p_->st; }
 std::string Model::describe() const { return p_->describe(); }
 std::vector<std::string> Model::info_lines() const { return p_->info_lines(); }

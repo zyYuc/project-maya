@@ -27,7 +27,7 @@ def _arguments(text):
 
 SEP = "::"                    # a namespace's function inside Maya: "ns::name" (DeepSeek's encoder's own form)
 SEALED = "maya-r1:"           # Maya's encrypted_content: the reasoning itself, base64 - opaque, not encrypted
-SUMMARIES = (None, "auto", "concise", "detailed")
+SUMMARIES = (None, "none", "auto", "concise", "detailed")
 
 
 def seal(text):
@@ -171,17 +171,18 @@ def normalize_request(req):
     allowed = {"model", "input", "instructions", "tools", "tool_choice", "parallel_tool_calls", "reasoning",
                "max_output_tokens", "temperature", "top_p", "stream", "store", "metadata", "previous_response_id",
                "background", "text", "truncation", "include", "service_tier", "prompt_cache_key", "client_metadata",
-               "top_logprobs", "ablate"}   # (ablate: Maya's refusal-ablation switch, as on Chat Completions)
+               "top_logprobs", "ablate", "prompt_cache_retention", "safety_identifier", "user", "stream_options",
+               "max_tool_calls", "context_management"}   # (ablate: Maya's refusal-ablation switch, as on Chat Completions)
     for key in req:
         if key not in allowed:
             raise ValueError(f"unsupported Responses parameter: {key}")
     if "model" in req:
         _string(req["model"], "model")
-    if "prompt_cache_key" in req:
+    if req.get("prompt_cache_key") is not None:
         key = _string(req["prompt_cache_key"], "prompt_cache_key")
         if len(key) > 256:
             raise ValueError("prompt_cache_key must be at most 256 characters")
-    if "client_metadata" in req and (not isinstance(req["client_metadata"], dict) or any(
+    if req.get("client_metadata") is not None and (not isinstance(req["client_metadata"], dict) or any(
             not isinstance(k, str) or not isinstance(v, str) for k, v in req["client_metadata"].items())):
         raise ValueError("client_metadata must be a string-to-string object")
     for key in ("stream", "store", "background", "parallel_tool_calls"):
@@ -191,8 +192,8 @@ def normalize_request(req):
         _string(req["previous_response_id"], "previous_response_id")
     if req.get("background") and req.get("store") is not True:
         raise ValueError("background=true requires explicit store=true")
-    if req.get("truncation", "disabled") != "disabled":
-        raise ValueError("truncation: only disabled is supported; requests are never truncated")
+    if req.get("truncation") not in (None, "disabled", "auto"):
+        raise ValueError("truncation: must be disabled or auto")
     include = req.get("include")
     # logprobs: include "message.output_text.logprobs" (OpenAI's way to ask), or a top_logprobs alone; the answer's
     # output_text parts then carry them (Chat-style: logprobs true and top_logprobs, for Service.run and the engine)
@@ -207,21 +208,21 @@ def normalize_request(req):
     if include not in (None, []) and include != ["reasoning.encrypted_content"]:
         raise ValueError(f"include: only reasoning.encrypted_content and message.output_text.logprobs are supported "
                          f"(this request's include: {str(include)[:80]})")
-    if req.get("service_tier", "auto") != "auto":
-        raise ValueError("service_tier: only auto is supported")
+    if req.get("service_tier") not in (None, "auto", "default", "priority", "flex", "scale"):
+        raise ValueError("service_tier: must be auto, default, priority, flex or scale")
     reasoning = req.get("reasoning")
     if reasoning is not None:
         if not isinstance(reasoning, dict) or set(reasoning) - {"effort", "summary"}:
             raise ValueError("reasoning: only effort and summary are supported")
         # a summary request is accepted; the reasoning itself comes back as reasoning_text (no summarizer here)
         if reasoning.get("summary") not in SUMMARIES:
-            raise ValueError("reasoning.summary must be auto, concise or detailed")
+            raise ValueError("reasoning.summary must be none, auto, concise or detailed")
     metadata = req.get("metadata")
     if metadata is not None and (not isinstance(metadata, dict) or len(metadata) > 16 or any(
             not isinstance(k, str) or len(k) > 64 or not isinstance(v, str) or len(v) > 512
             for k, v in metadata.items())):
         raise ValueError("metadata must contain at most 16 string pairs (keys <=64, values <=512 characters)")
-    if "max_output_tokens" in req and (type(req["max_output_tokens"]) is not int or req["max_output_tokens"] < 1):
+    if req.get("max_output_tokens") is not None and (type(req["max_output_tokens"]) is not int or req["max_output_tokens"] < 1):
         raise ValueError("max_output_tokens must be a positive integer")
 
     tools = flat_tools(req.get("tools"))
