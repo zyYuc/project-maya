@@ -7,7 +7,7 @@ here=$(cd "$(dirname "$0")/../.." && pwd); jobs=${1:-3}
 V12=/opt/strix-halo/releases/maya-ds4-exl3-dual-xtx-1m-v12
 rt=$V12/rocm; compat=$V12/rocm-compat/usr/lib/x86_64-linux-gnu; ov=$V12/include-overlay; cmake=$V12/source/.venv/bin/cmake
 cd "$here"
-if [[ ! -d third_party/llama.cpp ]]; then cp -a /opt/strix-halo/releases/maya-ds4-exl3-dual-xtx-1m-v12-1219/source/third_party/llama.cpp third_party/; fi
+if [[ ! -d third_party/llama.cpp ]]; then cp -a "$V12/source/third_party/llama.cpp" third_party/; fi
 fp=$(cd third_party/llama.cpp && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')
 [[ $fp == 8053cd007a594545d97657e1d5db2e944277a8252fe7670ae0b1ecee407acc47 ]] || { echo "llama.cpp fingerprint $fp"; exit 1; }
 [[ -z "$(git status --porcelain --untracked-files=no)" ]] || { echo "tree not clean"; git status --short; exit 1; }

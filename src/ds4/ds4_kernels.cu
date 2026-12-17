@@ -6198,10 +6198,10 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
                    sink, heads, d, scale, out, Finish());
         return;
     }
-    if (heads_per_block == kAttnWmma) {   // (a prompt chunk or DS4_ATTN_WIN_MMA window: matrix cores where available)
+    if (heads_per_block == kAttnWmma || heads_per_block == kAttnWinWmma) {   // (a prompt chunk or DS4_ATTN_WIN_MMA window: matrix cores where available)
         static_assert(kThreads == 256, "the WMMA kernel's softmax: a thread a (head, row) of 16 x 16");
         if (attn_wmma_now() && heads % 16 == 0) {
-            if (T <= kAttnScratchT) {
+            if (heads_per_block == kAttnWinWmma && T <= kAttnScratchT) {
                 static const int win_split = [] {
                     const char* e = std::getenv("MAYA_DS4_ATTN_WIN_SPLIT"); if (!e) e = std::getenv("DS4_ATTN_WIN_SPLIT");
                     return e ? std::atoi(e) : 8;
