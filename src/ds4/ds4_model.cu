@@ -26775,13 +26775,8 @@ struct Model::Impl {
             ar.nsel[t] = nsel[t];
         }
         (void) A;
-        static const int win_mma_out = [] {
-            const char* e = ds4_env("DS4_ATTN_WIN_MMA");
-            return e ? std::atoi(e) : 0;
-        }();
-        const int hpb_out = (win_mma_out > 0 && T >= win_mma_out && ckv_fmt == kKvFp4 && NHL % 16 == 0) ? kAttnWmma : 0;
         sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
-                    1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, hpb_out, &d.attn_scr);
+                    1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, 0, &d.attn_scr);
         Finish fo;
         fo.rd = g.rd;
         fo.pos = (int) p0;
@@ -26861,14 +26856,9 @@ struct Model::Impl {
             fo.freqs = freqs;
             fo.inverse = 1;
             fo.quant = 1;
-            static const int win_mma_core = [] {
-                const char* e = ds4_env("DS4_ATTN_WIN_MMA");
-                return e ? std::atoi(e) : 0;
-            }();
-            const int hpb_core = (win_mma_core > 0 && T >= win_mma_core && ckv_fmt == kKvFp4 && NHL % 16 == 0) ? kAttnWmma : 0;
             bool fd = false;   // (DS4_FIN_FOLD: the few-queries kernel finished the output itself)
             sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
-                        1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, hpb_core, &d.attn_scr, fin_fold ? &fo : nullptr, &fd);
+                        1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, 0, &d.attn_scr, fin_fold ? &fo : nullptr, &fd);
             if (!fd) finish(o_r, T * NHL, HD, HD, fo, s);
         }
         return true;
