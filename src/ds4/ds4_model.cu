@@ -1501,7 +1501,7 @@ struct Model::Impl {
     bool hp_skip_protected(const Layer& l) const {
         if (l.mtp) return true;
         if (hp_skip_protect_ht.first > 0 && l.il < hp_skip_protect_ht.first) return true;
-        if (hp_skip_protect_ht.second > 0 && l.il >= g.n_layers - hp_skip_protect_ht.second) return true;
+        if (hp_skip_protect_ht.second > 0 && l.il >= g.nl - hp_skip_protect_ht.second) return true;
         return false;
     }
     std::vector<int> draft_gpu;       // DS4_DRAFT_GPU: each block's selected device, across TP groups
