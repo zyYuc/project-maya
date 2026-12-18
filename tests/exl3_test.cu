@@ -12,6 +12,11 @@
 //                                 and its hash: MAYA_GLM_EXL3_DECODE=legacy and =legacy-f32 must write the same bytes
 //   exl3_test --bench-gemm-rows   gemm_rows 在 DeepSeek-V4.1-Flash 密集投影尺寸上的精度门禁与耗时/吞吐微基准
 //                                 （详见 bench_gemm_rows 上方注释）
+//   exl3_test --bench-mv          x3::mv 在 DeepSeek-V4.1 密集投影尺寸上的精度门禁与耗时/吞吐微基准
+//                                 （EXL3_WMMA_MV=0 vs 1；详见 bench_mv_micro 上方注释）
+//   exl3_test --bench-win-experts x3::win_experts 在 DeepSeek-V4.1-Flash TP2 窗口规格上的精度门禁与耗时/带宽微基准
+//                                 （稀疏/热点两种路由分布，EXL3_WMMA_WIN=0 vs 1；详见 bench_win_experts 上方注释）
+//   exl3_test --bench-mv-decode   旧版 --bench-mv：单 token 密集 GEMV 的 6-bit 快速计时与校验和（保留兼容）
 #include "maya/kernels/cpu/exl3_cpu.hpp"
 #include "maya/kernels/cpu/exl3_ref.hpp"
 #include "maya/kernels/exl3.hpp"
@@ -2454,9 +2459,9 @@ void bench_win() {
     cudaFree(d_sink);
 }
 
-// --bench-mv: one decode token's dense GEMVs at DeepSeek-V4.1's geometry, 6-bit (K2 12, mul1) as the 3.5 bpw pack's
-// attention and shared expert: us a call, the trellis read rate, and a checksum of the outputs' bits (equal before and
-// after a kernel change that keeps the bits)
+// --bench-mv-decode（旧版 --bench-mv，保留兼容）: one decode token's dense GEMVs at DeepSeek-V4.1's geometry,
+// 6-bit (K2 12, mul1) as the 3.5 bpw pack's attention and shared expert: us a call, the trellis read rate, and a
+// checksum of the outputs' bits (equal before and after a kernel change that keeps the bits)
 void bench_mv() {
     struct Shape { const char* name; int k, n, per_tok; };
     const Shape shapes[] = {{"wq_a", 5120, 1280, 1},   {"wq_b", 1280, 32768, 1}, {"wkv", 5120, 512, 1},
@@ -2804,16 +2809,615 @@ void bench_gemm_rows() {
                 ex::launch_errors());
 }
 
+// ---------------------------------------------------------------------------------------------
+// --bench-mv / --bench-win-experts 的公共 CPU 参考辅助
+// 误差统计：max_abs_diff、rel_l2_err 与参考 RMS（门限同 bench_gemm_rows：rel_l2 <= 3e-3 且
+// max_abs <= 8 * 3e-3 * rms + 1e-6）。
+void bench_err_metrics(const std::vector<float>& got, const std::vector<float>& want, double& max_abs,
+                       double& rel_l2, double& rms, bool& finite) {
+    double se = 0.0, sr = 0.0, worst = 0.0;
+    finite = true;
+    for (size_t i = 0; i < want.size(); ++i) {
+        const float g = i < got.size() ? got[i] : 0.0f;
+        if (!std::isfinite(g)) finite = false;
+        const double d = (double) g - (double) want[i];
+        se += d * d;
+        sr += (double) want[i] * (double) want[i];
+        worst = std::max(worst, std::fabs(d));
+    }
+    const double n = (double) std::max<size_t>(1, want.size());
+    max_abs = worst;
+    rel_l2 = std::sqrt(se / std::max(sr, 1e-30));
+    rms = std::sqrt(sr / n);
+}
+
+// 与设备端 swiglu 同一语义：limit > 0 时 gate 上限截断、up 双侧截断，再 silu(gate) * up。
+float bench_swiglu_ref(float gv, float uv, float limit) {
+    if (limit > 0.0f) {
+        gv = std::min(gv, limit);
+        uv = std::min(std::max(uv, -limit), limit);
+    }
+    return (gv / (1.0f + std::exp(-gv))) * uv;
+}
+
+// 多行 CPU 参考：rows 组输入（xrows 连续 rows x k，F32）经 y = H(H(x * suh) W') * svh 后的结果（rows x n）。
+// 与 cpu::exl3_mv 同一算术（输入乘 suh -> 128 点 Hadamard -> 舍入到 FP16 -> 乘 W' -> Hadamard -> 乘 svh）；
+// 累加用 float（与 bench_gemm_rows 的 gemm_rows_ref 一致，和 exl3_mv 的 double 累加相差约 1e-6，远小于 3e-3 门限）。
+void mv_rows_ref(const float* w, const uint16_t* suh, const uint16_t* svh, int k, int n,
+                 const std::vector<float>& xrows, int rows, std::vector<float>& out) {
+    std::vector<float> a((size_t) rows * k);
+    for (int row = 0; row < rows; ++row) {
+        const float* src = xrows.data() + (size_t) row * k;
+        float* dst = a.data() + (size_t) row * k;
+        for (int i = 0; i < k; ++i) dst[i] = src[i] * f32_from_f16(suh[i]);
+        cpu::exl3_had128(dst, (size_t) k);
+        for (int i = 0; i < k; ++i) dst[i] = f32_from_f16(f16_from_f32(dst[i]));
+    }
+    out.assign((size_t) rows * n, 0.0f);
+    constexpr int CB = 512;   // 列分块：W' 的每一行只从内存流式读一次，行内输出留在 L2
+    for (int c0 = 0; c0 < n; c0 += CB) {
+        const int nc = std::min(CB, n - c0);
+        for (int r = 0; r < k; ++r) {
+            const float* wr = w + (size_t) r * n + c0;
+            for (int row = 0; row < rows; ++row) {
+                const float av = a[(size_t) row * k + r];
+                float* cr = out.data() + (size_t) row * n + c0;
+                for (int c = 0; c < nc; ++c) cr[c] += av * wr[c];
+            }
+        }
+    }
+    for (int row = 0; row < rows; ++row) {
+        float* y = out.data() + (size_t) row * n;
+        cpu::exl3_had128(y, (size_t) n);
+        for (int c = 0; c < n; ++c) y[c] *= f32_from_f16(svh[c]);
+    }
+}
+
+// --bench-mv：x3::mv 在 DeepSeek-V4.1 典型密集投影尺寸上的精度门禁 + 性能微基准：
+//   量化  k2 = 5（2.5 bpw，线上主力）与 k2 = 4（2.0 bpw），cb = 2（mul1）；
+//   尺寸  K x N：7168x2048、7168x4096、7168x7168、5120x2304、1280x32768（均满足 K/N 128 对齐与 supported()）；
+//   列数  ncol：1, 4, 8, 12, 16（kMaxMvCols == 16 时的合法全集；绝不超过 kMaxMvCols）；
+//   批    单个大 job（jobs = 1）与典型多 job 合批（jobs = 2，两个独立矩阵共享同一批激活，模拟注意力/共享专家合批）；
+//   精度  对高精度 CPU 参考（mv_rows_ref）校验 max_abs_diff 与 rel_l2_err，阈值 3e-3：
+//          每个 case 同时核对 (alpha=1, bias=null) 与 (alpha=0.75, bias!=null) 两种调用；
+//          另检查输出缓冲区列间填充（y_cs = n + 64）未被越界写入；任一不达标打印 FAIL 并返回非零退出码。
+//   性能  3 轮 warmup 后用 cudaEventRecord 连续测 BENCH_MV_ITERS（默认 20）次，打印 ms/call、
+//          TFLOPS = 2 * ncol * jobs * K * N / s、等效权重带宽 GB/s = jobs * trellis 字节数 / s。
+// 环境变量：BENCH_MV_ITERS（20）、BENCH_MV_K2（默认依次 5、4）、BENCH_MV_CB（2）、BENCH_MV_NCOL
+// （默认 1,4,8,12,16）、BENCH_MV_JOBS（默认 1,2）、BENCH_MV_ONLY（KxN 列表，逗号分隔，如 7168x2048）。
+// 内核分派开关（EXL3_WMMA_MV / EXL3_WMMA / MAYA_EXL3_WMMA）按当前设置打印在表头，切换后重跑即得加速比。
+void bench_mv_micro() {
+    auto env_int = [](const char* n, int d) {
+        const char* v = std::getenv(n);
+        return v != nullptr && *v ? std::atoi(v) : d;
+    };
+    auto parse_ints = [](const char* v) {
+        std::vector<int> out;
+        for (const char* p = v; p != nullptr && *p;) {
+            out.push_back(std::atoi(p));
+            while (*p && *p != ',') ++p;
+            if (*p == ',') ++p;
+        }
+        return out;
+    };
+    struct Shape {
+        int k, n;
+    };
+    const Shape shapes[] = {{7168, 2048}, {7168, 4096}, {7168, 7168}, {5120, 2304}, {1280, 32768}};
+    const int cb = env_int("BENCH_MV_CB", 2);
+    const int iters = std::max(1, env_int("BENCH_MV_ITERS", 20));
+    std::vector<int> k2s = {5, 4};
+    if (const int k2_env = env_int("BENCH_MV_K2", 0); k2_env > 0) k2s = {k2_env};
+    std::vector<int> ncols;
+    for (int c : {1, 4, 8, 12, 16, 24})
+        if (c <= ex::kMaxMvCols) ncols.push_back(c);
+    if (const char* v = std::getenv("BENCH_MV_NCOL"); v != nullptr && *v) {
+        ncols.clear();
+        for (int c : parse_ints(v))
+            if (c >= 1 && c <= ex::kMaxMvCols) ncols.push_back(c);
+    }
+    std::vector<int> jobs_list = {1, 2};
+    if (const char* v = std::getenv("BENCH_MV_JOBS"); v != nullptr && *v) {
+        jobs_list.clear();
+        for (int j : parse_ints(v))
+            if (j >= 1 && j <= ex::kMaxMvJobs) jobs_list.push_back(j);
+    }
+    if (ncols.empty()) ncols = {1};
+    if (jobs_list.empty()) jobs_list = {1};
+    const int max_ncol = *std::max_element(ncols.begin(), ncols.end());
+    const int max_jobs = *std::max_element(jobs_list.begin(), jobs_list.end());
+    std::vector<std::string> only;
+    if (const char* v = std::getenv("BENCH_MV_ONLY"); v != nullptr && *v) {
+        std::stringstream ss(v);
+        std::string tok;
+        while (std::getline(ss, tok, ','))
+            if (!tok.empty()) only.push_back(tok);
+    }
+    cudaDeviceProp prop{};
+    int dev = 0;
+    CK(cudaGetDevice(&dev));
+    CK(cudaGetDeviceProperties(&prop, dev));
+    const char* wmv = std::getenv("EXL3_WMMA_MV");
+    const char* ww = std::getenv("EXL3_WMMA");
+    const char* wc = std::getenv("MAYA_EXL3_WMMA");
+    std::printf("  bench mv: %s, cb %d (mul1), iters %d, tol 3.0e-03, kMaxMvCols %d, mma_supported %d, prompt_wmma %d, "
+                "EXL3_WMMA_MV=%s EXL3_WMMA=%s MAYA_EXL3_WMMA=%s\n",
+                prop.name, cb, iters, ex::kMaxMvCols, (int) ex::mma_supported(), (int) ex::prompt_wmma(),
+                wmv ? wmv : "unset", ww ? ww : "unset", wc ? wc : "unset");
+    std::printf("  %5s %5s %4s %4s %4s %5s %11s %10s %11s %10s %10s %8s %7s  %s\n", "K", "N", "K2", "jobs", "ncol",
+                "split", "max_abs", "rel_l2", "ba_max", "ba_rel", "ms/call", "TFLOPS", "GB/s", "gate");
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    CK(cudaEventCreate(&ev0));
+    CK(cudaEventCreate(&ev1));
+    for (const int k2 : k2s) {
+        if (!ex::k2_supported(k2, cb)) {
+            std::printf("  (K2 %d 配 cb %d 不是合法的 EXL3 位率，跳过)\n", k2, cb);
+            continue;
+        }
+        for (const Shape& s : shapes) {
+            const std::string label = std::to_string(s.k) + "x" + std::to_string(s.n);
+            if (!only.empty() && std::find(only.begin(), only.end(), label) == only.end()) continue;
+            // 主机侧随机矩阵与 CPU 参考
+            std::vector<HostMat> hm;
+            hm.reserve((size_t) max_jobs);
+            for (int j = 0; j < max_jobs; ++j) hm.push_back(make_mat(s.k, s.n, k2, cb));
+            const size_t xs = (size_t) s.k + 128, ys = (size_t) s.n + 64;
+            std::vector<float> xflat((size_t) max_ncol * s.k), xpad((size_t) max_ncol * xs, 0.0f);
+            for (int c = 0; c < max_ncol; ++c) {
+                const std::vector<float> xc = rand_x(s.k, 2.0f);
+                std::copy(xc.begin(), xc.end(), xflat.begin() + (std::ptrdiff_t) ((size_t) c * s.k));
+                std::copy(xc.begin(), xc.end(), xpad.begin() + (std::ptrdiff_t) ((size_t) c * xs));
+            }
+            std::vector<std::vector<float>> bias((size_t) max_jobs), refs((size_t) max_jobs);
+            for (int j = 0; j < max_jobs; ++j) {
+                bias[(size_t) j] = rand_x(s.n);
+                std::vector<float> w((size_t) s.k * s.n);
+                cpu::exl3_inner_k2(hm[(size_t) j].tr.data(), s.n / 16, s.k, s.n, k2, cb, w.data());
+                mv_rows_ref(w.data(), hm[(size_t) j].suh.data(), hm[(size_t) j].svh.data(), s.k, s.n, xflat, max_ncol,
+                            refs[(size_t) j]);
+            }
+            // 设备侧矩阵、激活与输出
+            std::vector<uint32_t*> d_tr((size_t) max_jobs);
+            std::vector<uint16_t*> d_suh((size_t) max_jobs), d_svh((size_t) max_jobs);
+            std::vector<float*> d_y((size_t) max_jobs), d_bias((size_t) max_jobs);
+            std::vector<ex::Mat> mats((size_t) max_jobs);
+            for (int j = 0; j < max_jobs; ++j) {
+                d_tr[(size_t) j] = dev_copy(hm[(size_t) j].tr);
+                d_suh[(size_t) j] = dev_copy(hm[(size_t) j].suh);
+                d_svh[(size_t) j] = dev_copy(hm[(size_t) j].svh);
+                ex::Mat& m = mats[(size_t) j];
+                m = ex::Mat{};
+                m.trellis = d_tr[(size_t) j];
+                m.suh = d_suh[(size_t) j];
+                m.svh = d_svh[(size_t) j];
+                m.k = s.k;
+                m.n = s.n;
+                m.k2 = k2;
+                m.cb = cb;
+                CK(cudaMalloc(&d_y[(size_t) j], (size_t) max_ncol * ys * sizeof(float)));
+                d_bias[(size_t) j] = dev_copy(bias[(size_t) j]);
+            }
+            float* d_x = dev_copy(xpad);
+            const float guard = -7777.0f;
+            const std::vector<float> yguard((size_t) max_ncol * ys, guard);
+            const int splits = ex::mv_splits(mats[0]);
+            for (const int ncol : ncols) {
+                if (ncol > max_ncol) continue;
+                for (const int njobs : jobs_list) {
+                    if (njobs > max_jobs) continue;
+                    std::vector<ex::MvJob> jobs((size_t) njobs);
+                    auto setup = [&](bool with_bias) {
+                        for (int j = 0; j < njobs; ++j) {
+                            ex::MvJob& jb = jobs[(size_t) j];
+                            jb = ex::MvJob{};
+                            jb.m = &mats[(size_t) j];
+                            jb.xf = d_x;
+                            jb.y = d_y[(size_t) j];
+                            jb.bias = with_bias ? d_bias[(size_t) j] : nullptr;
+                            jb.alpha = with_bias ? 0.75f : 1.0f;
+                            jb.ncol = ncol;
+                            jb.xf_cs = xs;
+                            jb.y_cs = ys;
+                        }
+                    };
+                    auto reset_y = [&] {
+                        for (int j = 0; j < njobs; ++j)
+                            CK(cudaMemcpy(d_y[(size_t) j], yguard.data(), yguard.size() * sizeof(float),
+                                          cudaMemcpyHostToDevice));
+                    };
+                    bool ok = true;
+                    auto check = [&](bool with_bias, double& max_abs, double& rel_l2) {
+                        std::vector<float> got_all, want_all;
+                        got_all.reserve((size_t) njobs * ncol * s.n);
+                        want_all.reserve((size_t) njobs * ncol * s.n);
+                        bool guard_ok = true;
+                        for (int j = 0; j < njobs; ++j) {
+                            const std::vector<float> yhost = host_copy(d_y[(size_t) j], yguard.size());
+                            for (int c = 0; c < ncol; ++c) {
+                                const float* yc = yhost.data() + (size_t) c * ys;
+                                for (int r = 0; r < s.n; ++r) {
+                                    got_all.push_back(yc[r]);
+                                    double wv = (double) refs[(size_t) j][(size_t) c * s.n + r];
+                                    if (with_bias) wv = 0.75 * wv + (double) bias[(size_t) j][(size_t) r];
+                                    want_all.push_back((float) wv);
+                                }
+                                for (size_t r = (size_t) s.n; r < ys; ++r)
+                                    if (yc[r] != guard) guard_ok = false;
+                            }
+                            for (size_t i = (size_t) ncol * ys; i < yhost.size(); ++i)
+                                if (yhost[i] != guard) guard_ok = false;
+                        }
+                        double rms = 0.0;
+                        bool finite = true;
+                        bench_err_metrics(got_all, want_all, max_abs, rel_l2, rms, finite);
+                        const bool pass = finite && rel_l2 <= 3e-3 && max_abs <= 8.0 * 3e-3 * rms + 1e-6 && guard_ok;
+                        if (!guard_ok) {
+                            std::fprintf(stderr, "  bench mv: %s K2 %d ncol %d jobs %d 输出越界写入填充区\n",
+                                         label.c_str(), k2, ncol, njobs);
+                        }
+                        return pass;
+                    };
+                    double max_abs = 0.0, rel_l2 = 0.0, ba_abs = 0.0, ba_rel = 0.0;
+                    setup(false);
+                    reset_y();
+                    if (!ex::mv(jobs.data(), njobs, 0)) ok = false;
+                    CK(cudaDeviceSynchronize());
+                    ok = check(false, max_abs, rel_l2) && ok;
+                    setup(true);
+                    reset_y();
+                    if (!ex::mv(jobs.data(), njobs, 0)) ok = false;
+                    CK(cudaDeviceSynchronize());
+                    ok = check(true, ba_abs, ba_rel) && ok;
+                    setup(false);
+                    for (int i = 0; i < 3; ++i)
+                        if (!ex::mv(jobs.data(), njobs, 0)) ok = false;
+                    CK(cudaEventRecord(ev0, 0));
+                    for (int i = 0; i < iters; ++i)
+                        if (!ex::mv(jobs.data(), njobs, 0)) ok = false;
+                    CK(cudaEventRecord(ev1, 0));
+                    CK(cudaEventSynchronize(ev1));
+                    float ms = 0.0f;
+                    CK(cudaEventElapsedTime(&ms, ev0, ev1));
+                    ms /= (float) iters;
+                    if (!ok) ++g_fail;
+                    const double sec = std::max((double) ms, 1e-6) * 1e-3;
+                    const double tflops = 2.0 * ncol * njobs * s.k * s.n / sec / 1e12;
+                    const double wbytes = (double) njobs * (double) ex::trellis_bytes_k2(s.k, s.n, k2);
+                    const double gbs = wbytes / sec / 1e9;
+                    std::printf("  %5d %5d %4s %4d %4d %5d %11.4g %10.2e %11.4g %10.2e %10.5f %8.3f %7.1f  %s\n", s.k,
+                                s.n, kname(k2).c_str(), njobs, ncol, splits, max_abs, rel_l2, ba_abs, ba_rel, ms, tflops,
+                                gbs, ok ? "ok" : "FAIL");
+                }
+            }
+            for (int j = 0; j < max_jobs; ++j) {
+                cudaFree(d_tr[(size_t) j]);
+                cudaFree(d_suh[(size_t) j]);
+                cudaFree(d_svh[(size_t) j]);
+                cudaFree(d_y[(size_t) j]);
+                cudaFree(d_bias[(size_t) j]);
+            }
+            cudaFree(d_x);
+        }
+    }
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    std::printf("  bench mv: %s (%d failures, %d launch errors)\n", g_fail ? "FAIL" : "ok", g_fail,
+                ex::launch_errors());
+}
+
+// --bench-win-experts：x3::win_experts 在 DeepSeek-V4.1-Flash 单卡 TP2 窗口规格上的精度门禁 + 性能微基准：
+//   规模  T = 16、k = 6、n_embd = 5120、n_ff = 1152（BENCH_WIN_E / BENCH_WIN_F 可缩放）、k2 = {5,5,5}（gate/up/down
+//         均为 2.5 bpw）、cb = 2（mul1）、limit = 10.0f（开启 clamped SwiGLU，覆盖真实 clamp 路径）；
+//   专家池 E = 32 个独立随机量化专家（每个约 5.6 MB，共约 180 MB 显存；BENCH_WIN_EXPERTS 可缩放）；
+//   路由分布（必测两种，均含 96 个有效条目）：
+//     A-sparse：均匀稀疏型，96 条目分到 32 个专家，每专家 3 行（2–4 行区间，多数低于 WMMA 阈值）；
+//     B-hot   ：热点集中型，前 8 个热专家各 10 行（8–16 行），后 8 个冷专家各 2 行（1–2 行），重点压测多行 WMMA 专家核；
+//   参考  逐 token CPU 参考（按 plan_ptr / plan_w / sh_out / cpu_part，cpu_flag 交替取 0 和 1 两者都覆盖）：
+//         逐专家反量化 W'，批量做 gate/up -> clamped SwiGLU -> down -> 加权累加 -> 加 CPU lane 部分与共享专家输出；
+//         校验 out 的 max_abs_diff 与 rel_l2_err，阈值同 bench_gemm_rows（rel_l2 <= 3e-3 且
+//         max_abs <= 8 * 3e-3 * rms + 1e-6），超限报 FAIL 并返回非零退出码；
+//   性能  3 轮 warmup 后用 cudaEventRecord 连续测 BENCH_WIN_ITERS（默认 20）次，打印平均 ms/call、实际触发的
+//         groups 数、总有效权重读取量 MB（groups * 每专家 trellis 字节）与等效读取带宽 GB/s。
+// 环境变量：BENCH_WIN_ITERS（20）、BENCH_WIN_K2（默认 5）、BENCH_WIN_E（5120）、BENCH_WIN_F（1152）、
+//           BENCH_WIN_EXPERTS（32）。内核分派开关（EXL3_WMMA_WIN / EXL3_WMMA_WIN_MIN / EXL3_WMMA /
+//           MAYA_EXL3_WMMA）按当前设置打印在表头，切换后重跑同一命令即得加速比。
+void bench_win_experts() {
+    auto env_int = [](const char* n, int d) {
+        const char* v = std::getenv(n);
+        return v != nullptr && *v ? std::atoi(v) : d;
+    };
+    const int T = 16, k = 6;
+    const int E = std::max(128, env_int("BENCH_WIN_E", 5120) / 128 * 128);
+    const int F = std::max(128, env_int("BENCH_WIN_F", 1152) / 128 * 128);
+    const int NE = std::max(2, env_int("BENCH_WIN_EXPERTS", 32));
+    const int iters = std::max(1, env_int("BENCH_WIN_ITERS", 20));
+    const float limit = 10.0f;
+    std::vector<int> k2s = {5};
+    if (const int k2_env = env_int("BENCH_WIN_K2", 0); k2_env > 0) k2s = {k2_env};
+    // 两种路由分布的专家编号表（-1 表示该槽位不使用）与权重
+    const char* dist_name[2] = {"A-sparse", "B-hot"};
+    std::vector<int> plan_e[2];
+    std::vector<float> pw[2];
+    std::uniform_real_distribution<float> uw(0.05f, 0.5f);
+    for (int d = 0; d < 2; ++d) {
+        plan_e[d].assign((size_t) T * 8, -1);
+        pw[d].assign((size_t) T * 8, 0.0f);
+    }
+    for (int t = 0; t < T; ++t)
+        for (int i = 0; i < k; ++i) {
+            const int idx = t * 8 + i;
+            plan_e[0][(size_t) idx] = (t * k + i) % NE;
+            pw[0][(size_t) idx] = uw(g_rng);
+        }
+    const int hot = std::min(8, std::max(1, NE - 1));
+    const int cold = std::min(8, NE - hot);
+    for (int t = 0; t < T; ++t)
+        for (int i = 0; i < k; ++i) {
+            const int idx = t * 8 + i;
+            const int e = i < k - 1 ? (t + i) % hot : hot + (t % cold);
+            plan_e[1][(size_t) idx] = e;
+            pw[1][(size_t) idx] = uw(g_rng);
+        }
+    // 公共输入、CPU lane 部分、共享专家输出与 cpu_flag（交替 0/1）
+    const std::vector<float> xh = rand_x((size_t) T * E, 2.0f);
+    const std::vector<float> cpuh = rand_x((size_t) T * E, 1.0f);
+    const std::vector<float> shh = rand_x((size_t) T * E, 1.0f);
+    std::vector<int> flagh((size_t) T);
+    for (int t = 0; t < T; ++t) flagh[(size_t) t] = t % 2;
+    float* d_x = dev_copy(xh);
+    float* d_cpu = dev_copy(cpuh);
+    float* d_sh = dev_copy(shh);
+    int* d_flag = dev_copy(flagh);
+    float* d_pw[2] = {dev_copy(pw[0]), dev_copy(pw[1])};
+    float *d_h = nullptr, *d_part = nullptr, *d_out = nullptr;
+    CK(cudaMalloc(&d_h, (size_t) T * 8 * F * sizeof(float)));
+    CK(cudaMalloc(&d_part, (size_t) T * 8 * E * sizeof(float)));
+    CK(cudaMalloc(&d_out, (size_t) T * E * sizeof(float)));
+    cudaDeviceProp prop{};
+    int dev = 0;
+    CK(cudaGetDevice(&dev));
+    CK(cudaGetDeviceProperties(&prop, dev));
+    const char* wwin = std::getenv("EXL3_WMMA_WIN");
+    const char* wmin = std::getenv("EXL3_WMMA_WIN_MIN");
+    const char* ww = std::getenv("EXL3_WMMA");
+    const char* wc = std::getenv("MAYA_EXL3_WMMA");
+    std::printf("  bench win_experts: %s, T %d k %d n_embd %d n_ff %d experts %d, cb 2 (mul1), limit %.1f, iters %d, "
+                "tol 3.0e-03, cpu_flag alt 0/1, mma_supported %d, prompt_wmma %d, EXL3_WMMA_WIN=%s "
+                "EXL3_WMMA_WIN_MIN=%s EXL3_WMMA=%s MAYA_EXL3_WMMA=%s\n",
+                prop.name, T, k, E, F, NE, limit, iters, (int) ex::mma_supported(), (int) ex::prompt_wmma(),
+                wwin ? wwin : "unset", wmin ? wmin : "unset", ww ? ww : "unset", wc ? wc : "unset");
+    for (int d = 0; d < 2; ++d) {
+        std::vector<int> cnt((size_t) NE, 0);
+        int entries = 0;
+        for (int idx = 0; idx < T * 8; ++idx)
+            if (plan_e[d][(size_t) idx] >= 0) {
+                ++cnt[(size_t) plan_e[d][(size_t) idx]];
+                ++entries;
+            }
+        int minc = 1 << 30, maxc = 0, groups = 0;
+        for (int c : cnt)
+            if (c > 0) {
+                minc = std::min(minc, c);
+                maxc = std::max(maxc, c);
+                ++groups;
+            }
+        std::printf("  dist %-8s: %d entries, %d groups, rows/group %d..%d\n", dist_name[d], entries, groups, minc,
+                    maxc);
+    }
+    std::printf("  %-8s %4s %6s %11s %10s %10s %8s %7s  %s\n", "dist", "K2", "groups", "max_abs", "rel_l2", "ms/call",
+                "MB", "GB/s", "gate");
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    CK(cudaEventCreate(&ev0));
+    CK(cudaEventCreate(&ev1));
+    for (const int k2 : k2s) {
+        if (!ex::k2_supported(k2, 2)) {
+            std::printf("  (K2 %d 配 cb 2 不是合法的 EXL3 位率，跳过)\n", k2);
+            continue;
+        }
+        ex::ExpertLayout lay;
+        lay.cb = 2;
+        size_t at = 0, tr_bytes = 0;
+        for (int r = 0; r < 3; ++r) {
+            const int kk = r < 2 ? E : F, nn = r < 2 ? F : E;
+            lay.k2[r] = k2;
+            lay.trellis[r] = at;
+            tr_bytes += ex::trellis_bytes_k2(kk, nn, k2);
+            at += (ex::trellis_bytes_k2(kk, nn, k2) + 255) / 256 * 256;
+            lay.suh[r] = at;
+            at += (2 * (size_t) kk + 255) / 256 * 256;
+            lay.svh[r] = at;
+            at += (2 * (size_t) nn + 255) / 256 * 256;
+        }
+        const size_t stride = (at + 255) / 256 * 256;
+        // 主机侧 E 个独立随机专家 blob
+        std::vector<uint8_t> host_all((size_t) NE * stride, 0);
+        for (int e = 0; e < NE; ++e) {
+            uint8_t* b = host_all.data() + (size_t) e * stride;
+            for (int r = 0; r < 3; ++r) {
+                const HostMat hm = make_mat(r < 2 ? E : F, r < 2 ? F : E, k2, 2);
+                std::memcpy(b + lay.trellis[r], hm.tr.data(), hm.tr.size() * 4);
+                std::memcpy(b + lay.suh[r], hm.suh.data(), hm.suh.size() * 2);
+                std::memcpy(b + lay.svh[r], hm.svh.data(), hm.svh.size() * 2);
+            }
+        }
+        uint8_t* d_all = nullptr;
+        CK(cudaMalloc(&d_all, (size_t) NE * stride));
+        CK(cudaMemcpy(d_all, host_all.data(), host_all.size(), cudaMemcpyHostToDevice));
+        // CPU 参考：逐专家反量化 W'，对该专家在 A/B 两种分布下的全部条目批量计算
+        std::vector<double> acc[2];
+        for (int d = 0; d < 2; ++d) acc[d].assign((size_t) T * E, 0.0);
+        for (int e = 0; e < NE; ++e) {
+            struct Ent {
+                int dist, idx, t;
+            };
+            std::vector<Ent> ents;
+            for (int d = 0; d < 2; ++d)
+                for (int idx = 0; idx < T * 8; ++idx)
+                    if (plan_e[d][(size_t) idx] == e) ents.push_back({d, idx, idx / 8});
+            if (ents.empty()) continue;
+            const uint8_t* b = host_all.data() + (size_t) e * stride;
+            std::vector<float> wg((size_t) E * F), wu((size_t) E * F), wd((size_t) F * E);
+            cpu::exl3_inner_k2(reinterpret_cast<const uint32_t*>(b + lay.trellis[0]), F / 16, E, F, k2, 2, wg.data());
+            cpu::exl3_inner_k2(reinterpret_cast<const uint32_t*>(b + lay.trellis[1]), F / 16, E, F, k2, 2, wu.data());
+            cpu::exl3_inner_k2(reinterpret_cast<const uint32_t*>(b + lay.trellis[2]), E / 16, F, E, k2, 2, wd.data());
+            const int rows = (int) ents.size();
+            std::vector<float> xr((size_t) rows * E);
+            for (int i = 0; i < rows; ++i)
+                std::memcpy(xr.data() + (size_t) i * E, xh.data() + (size_t) ents[(size_t) i].t * E,
+                            (size_t) E * sizeof(float));
+            std::vector<float> g, u, h, dn;
+            mv_rows_ref(wg.data(), reinterpret_cast<const uint16_t*>(b + lay.suh[0]),
+                        reinterpret_cast<const uint16_t*>(b + lay.svh[0]), E, F, xr, rows, g);
+            mv_rows_ref(wu.data(), reinterpret_cast<const uint16_t*>(b + lay.suh[1]),
+                        reinterpret_cast<const uint16_t*>(b + lay.svh[1]), E, F, xr, rows, u);
+            h.assign((size_t) rows * F, 0.0f);
+            for (size_t i = 0; i < h.size(); ++i) h[i] = bench_swiglu_ref(g[i], u[i], limit);
+            mv_rows_ref(wd.data(), reinterpret_cast<const uint16_t*>(b + lay.suh[2]),
+                        reinterpret_cast<const uint16_t*>(b + lay.svh[2]), F, E, h, rows, dn);
+            for (int i = 0; i < rows; ++i) {
+                const Ent& en = ents[(size_t) i];
+                const double wv = (double) pw[en.dist][(size_t) en.idx];
+                double* dst = acc[en.dist].data() + (size_t) en.t * E;
+                const float* src = dn.data() + (size_t) i * E;
+                for (int c = 0; c < E; ++c) dst[c] += wv * (double) src[c];
+            }
+        }
+        std::vector<float> refs[2];
+        for (int d = 0; d < 2; ++d) {
+            refs[d].resize((size_t) T * E);
+            for (int t = 0; t < T; ++t)
+                for (int c = 0; c < E; ++c) {
+                    const size_t i = (size_t) t * E + c;
+                    double v = acc[d][i];
+                    if (flagh[(size_t) t]) v += (double) cpuh[i];
+                    v += (double) shh[i];
+                    refs[d][i] = (float) v;
+                }
+        }
+        // 设备侧 plan / groups（与 glmf::moe_win_group 相同的首次出现顺序与条目顺序）
+        struct DevPlan {
+            unsigned long long *plan = nullptr, *gp = nullptr;
+            int *gs = nullptr, *ge = nullptr, *ng = nullptr;
+            int groups = 0;
+        };
+        DevPlan dp[2];
+        for (int d = 0; d < 2; ++d) {
+            std::vector<unsigned long long> plan((size_t) T * 8, 0ull);
+            for (int idx = 0; idx < T * 8; ++idx)
+                if (plan_e[d][(size_t) idx] >= 0)
+                    plan[(size_t) idx] =
+                        (unsigned long long) (d_all + (size_t) plan_e[d][(size_t) idx] * stride);
+            std::vector<unsigned long long> gp;
+            std::vector<int> gstart(1, 0), gent;
+            std::vector<std::vector<int>> members;
+            for (int e = 0; e < T * 8; ++e) {
+                if (e % 8 >= k || plan[(size_t) e] == 0ull) continue;
+                size_t g = 0;
+                while (g < gp.size() && gp[g] != plan[(size_t) e]) ++g;
+                if (g == gp.size()) {
+                    gp.push_back(plan[(size_t) e]);
+                    members.emplace_back();
+                }
+                members[g].push_back(e);
+            }
+            for (auto& mm : members) {
+                for (int e : mm) gent.push_back(e);
+                gstart.push_back((int) gent.size());
+            }
+            const std::vector<int> ng = {(int) gp.size()};
+            dp[d].plan = dev_copy(plan);
+            dp[d].gp = dev_copy(gp);
+            dp[d].gs = dev_copy(gstart);
+            dp[d].ge = dev_copy(gent);
+            dp[d].ng = dev_copy(ng);
+            dp[d].groups = (int) gp.size();
+        }
+        for (int d = 0; d < 2; ++d) {
+            ex::WinArgs w;
+            w.grp_ptr = dp[d].gp;
+            w.grp_start = dp[d].gs;
+            w.grp_ent = dp[d].ge;
+            w.n_groups = dp[d].ng;
+            w.plan_ptr = dp[d].plan;
+            w.plan_w = d_pw[d];
+            w.cpu_part = d_cpu;
+            w.cpu_stride = (size_t) E;
+            w.cpu_flag = d_flag;
+            w.x = d_x;
+            w.x_stride = (size_t) E;
+            w.h = d_h;
+            w.part = d_part;
+            w.sh_out = d_sh;
+            w.out = d_out;
+            w.out_stride = (size_t) E;
+            w.lay = lay;
+            w.T = T;
+            w.k = k;
+            w.n_embd = E;
+            w.n_ff = F;
+            w.limit = limit;
+            // 不设 max_groups：与 test_win / bench_win 一致，win_experts 内部按 groups = T*k 推得 tok_rows = T
+            // （若把它压到实际 groups 数，tok_rows = groups/k 会小于热点组行数，HIP/MAYA_EXL3_WIN_TOK 会选错 Tok 档）。
+            w.max_groups = 0;
+            bool ok = true;
+            if (!ex::win_experts(w, 0)) ok = false;
+            CK(cudaDeviceSynchronize());
+            const std::vector<float> got = host_copy(d_out, (size_t) T * E);
+            double max_abs = 0.0, rel_l2 = 0.0, rms = 0.0;
+            bool finite = true;
+            bench_err_metrics(got, refs[d], max_abs, rel_l2, rms, finite);
+            const bool gate_ok = finite && rel_l2 <= 3e-3 && max_abs <= 8.0 * 3e-3 * rms + 1e-6;
+            ok = ok && gate_ok;
+            for (int i = 0; i < 3; ++i)
+                if (!ex::win_experts(w, 0)) ok = false;
+            CK(cudaEventRecord(ev0, 0));
+            for (int i = 0; i < iters; ++i)
+                if (!ex::win_experts(w, 0)) ok = false;
+            CK(cudaEventRecord(ev1, 0));
+            CK(cudaEventSynchronize(ev1));
+            float ms = 0.0f;
+            CK(cudaEventElapsedTime(&ms, ev0, ev1));
+            ms /= (float) iters;
+            if (!ok) ++g_fail;
+            const double sec = std::max((double) ms, 1e-6) * 1e-3;
+            const double bytes = (double) dp[d].groups * (double) tr_bytes;
+            const double mb = bytes / 1e6, gbs = bytes / sec / 1e9;
+            std::printf("  %-8s %4s %6d %11.4g %10.2e %10.5f %8.1f %7.1f  %s\n", dist_name[d], kname(k2).c_str(),
+                        dp[d].groups, max_abs, rel_l2, ms, mb, gbs, ok ? "ok" : "FAIL");
+        }
+        for (int d = 0; d < 2; ++d)
+            for (void* p : {(void*) dp[d].plan, (void*) dp[d].gp, (void*) dp[d].gs, (void*) dp[d].ge,
+                            (void*) dp[d].ng})
+                cudaFree(p);
+        cudaFree(d_all);
+    }
+    for (void* p : {(void*) d_x, (void*) d_cpu, (void*) d_sh, (void*) d_flag, (void*) d_pw[0], (void*) d_pw[1],
+                    (void*) d_h, (void*) d_part, (void*) d_out})
+        cudaFree(p);
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    std::printf("  bench win_experts: %s (%d failures, %d launch errors)\n", g_fail ? "FAIL" : "ok", g_fail,
+                ex::launch_errors());
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--bench-gemm-rows") {
         bench_gemm_rows();
+        return g_fail != 0 || ex::launch_errors() != 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--bench-mv") {
+        bench_mv_micro();
+        return g_fail != 0 || ex::launch_errors() != 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--bench-win-experts") {
+        bench_win_experts();
         return g_fail != 0 || ex::launch_errors() != 0;
     }
     if (argc > 1 && std::string(argv[1]) == "--bench-set") {
         bench_set();
         return g_fail != 0 || ex::launch_errors() != 0;
     }
-    if (argc > 1 && std::string(argv[1]) == "--bench-mv") {
+    if (argc > 1 && std::string(argv[1]) == "--bench-mv-decode") {
         bench_mv();
         return 0;
     }
