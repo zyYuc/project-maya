@@ -2928,6 +2928,13 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(ds4_store_test PRIVATE maya_warnings Threads::Threads)
   add_test(NAME ds4_store_test COMMAND ds4_store_test ${CMAKE_CURRENT_BINARY_DIR})
   set_tests_properties(ds4_store_test PROPERTIES TIMEOUT 120)
+  # maya-ds4 启动期 DS4_* / MAYA_DS4_* 环境变量白名单防呆校验（src/ds4/ds4_env_guard.hpp；纯 host 代码，无 GPU 依赖）
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_env_guard_test.cpp")
+    add_executable(ds4_env_guard_test EXCLUDE_FROM_ALL tests/ds4_env_guard_test.cpp)
+    target_include_directories(ds4_env_guard_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ds4")
+    target_link_libraries(ds4_env_guard_test PRIVATE maya_warnings)
+    add_test(NAME ds4_env_guard_test COMMAND ds4_env_guard_test)
+  endif()
 endif()
 
 if(MAYA_BUILD_TESTS)

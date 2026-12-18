@@ -26,6 +26,7 @@
 // leaves this one past one of them goes back to it (ds4_marks.hpp).  `logprobs=<k>` (0 .. 20) asks for an
 // `LP <id> <logprob> <id>:<logprob> ...` line after each T line: the token's log-probability and its row's k most likely
 // (ds4_logprobs.hpp; INFO logprobs=20 says the engine has them).
+#include "ds4_env_guard.hpp"   // 启动期 DS4_* / MAYA_DS4_* 环境变量白名单防呆校验
 #include "ds4_evt.hpp"
 #include "ds4_logprobs.hpp"
 #include "ds4_marks.hpp"
@@ -4148,8 +4149,13 @@ std::string shipped_profile(const char* argv0) {
 
 }  // namespace
 
+// 启动期 DS4_* 环境变量防呆校验：进程环境里出现未知的 DS4_* / MAYA_DS4_* 变量时默认以非零退出码终止启动；
+// DS4_ALLOW_UNKNOWN_ENV 为非空且不为 "0" 时只打印 stderr 警告并继续（详见 ds4_env_guard.hpp）。
+static int ds4_check_unknown_envs() { return maya::ds4::env_guard::check_process_envs(stderr); }
+
 int main(int argc, char** argv) {
     maya::platform::env_aliases();   // (MAYA_* settings under their older names too)
+    if (const int env_rc = ds4_check_unknown_envs(); env_rc != 0) return env_rc;   // 尽早报错，避免加载模型后才失败
 #if defined(__linux__)
     // the kernel's NUMA balancing (kernel.numa_balancing=1) scans memory whose policy migrates on fault: every thread
     // then takes hinting faults - the launch thread hundreds a second, the CPU lane's workers on their shared scratch,
