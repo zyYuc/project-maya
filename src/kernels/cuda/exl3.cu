@@ -3996,7 +3996,8 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
         const char* v = std::getenv("EXL3_WMMA_MV_MIN_BLOCKS");
         return v != nullptr ? std::atoi(v) : 0;
     }();
-    const int min_blocks = min_blocks_override > 0 ? min_blocks_override : (sms >= 64 ? 56 : 32);
+    // HIP RDNA3/3.5 上 multiProcessorCount 返回 WGP 数（CU/2）：RX 7900 XT 为 42、Radeon 8060S 为 20。
+    const int min_blocks = min_blocks_override > 0 ? min_blocks_override : (sms >= 32 ? 48 : 32);
     const bool use_wmma_mv = wmma_mv_on && wmma_now();
     MvJob scalar_jobs[kMaxMvJobs];
     int scalar_count = 0;
