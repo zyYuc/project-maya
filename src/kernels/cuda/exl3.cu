@@ -3235,11 +3235,11 @@ template <int K2, int cb> struct RunHipRows {
             (m, x, ldx, rows, y, ldy, beta);
     }
 };
-#if defined(MAYA_USE_HIP) && defined(EXL3_WMMA)
+#if defined(MAYA_USE_HIP)
 template <int K2, int cb>
 __global__ void __launch_bounds__(kThreads) wmma_rows_kernel(Mat m, const uint16_t* x, int ldx, int rows,
                                                              float* y, int ldy, float beta) {
-    __shared__ __align__(16) WmmaSmem11<K2, 16> sm;
+    __shared__ __align__(32) WmmaSmem11<K2, 16> sm;
     const int row = blockIdx.x * 16;
     const int nc = min(16, rows - row);
     const int warp = threadIdx.x >> 5;
@@ -3247,8 +3247,8 @@ __global__ void __launch_bounds__(kThreads) wmma_rows_kernel(Mat m, const uint16
 #pragma unroll
     for (int j = 0; j < 2; ++j)
         if (warp + j * 8 < nc) in[j].h = x + (size_t) (row + warp + j * 8) * ldx;
-    block_gemm_w<K2, cb, 16, 16>(m.trellis, m.ld > 0 ? m.ld : m.n / 16, blockIdx.y * 8, 0, m.k, in,
-                                 m.suh, nc, sm);
+    block_gemm_w<K2, cb, K2, 16, false, true>(m.trellis, m.ld > 0 ? m.ld : m.n / 16, blockIdx.y * 8, 0, m.k, in,
+                                              m.suh, nc, sm);
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
         const int r = warp + j * 8;
@@ -4651,7 +4651,6 @@ void gemm_rows(const Mat& m, const uint16_t* x16, int ldx, int rows, float* y, i
     launch_check("gemm_rows");
 #else
     if (rows <= 0) return;
-#if defined(EXL3_WMMA)
     static const bool gemm_wmma_on = [] {
         const char* v = std::getenv("EXL3_WMMA_GEMM");
         return v == nullptr || std::atoi(v) != 0;
@@ -4661,7 +4660,6 @@ void gemm_rows(const Mat& m, const uint16_t* x16, int ldx, int rows, float* y, i
         launch_check("HIP gemm_rows WMMA");
         return;
     }
-#endif
     if (!supported(m) || !dispatch<RunHipRows>(m.k2, m.cb, m, x16, ldx, rows, y, ldy, beta, s)) {
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
         return;
