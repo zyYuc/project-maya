@@ -974,7 +974,7 @@ void test_mixed(int cb) {
     for (uint8_t* b : d_blob) cudaFree(b);
 }
 
-// mv with several activations (a verify window's tokens) against one mv job per activation: the same bits
+// 多列结果对比逐列调用：HIP 的非 q8、16 列输出允许 WMMA 舍入误差，其余结果逐位一致。
 void test_mv_n(int k, int n, int k2, int cb, bool q8, int ncol) {
     HostMat h = make_mat(k, n, k2, cb);
     ex::Mat m;
@@ -1029,13 +1029,35 @@ void test_mv_n(int k, int n, int k2, int cb, bool q8, int ncol) {
         if (!ex::mv(&j, 1, 0)) ++g_fail;
     CK(cudaDeviceSynchronize());
     const std::vector<float> a = host_copy(d_y1, (size_t) ncol * ys), b = host_copy(d_yn, (size_t) ncol * ys);
-    size_t diff = 0;
-    for (size_t i = 0; i < a.size(); ++i) diff += std::memcmp(&a[i], &b[i], sizeof(float)) != 0;
     const std::string what = "mv x" + std::to_string(ncol) + " k" + std::to_string(k) + " n" + std::to_string(n) +
                              " K" + kname(k2) + " cb" + std::to_string(cb) + (q8 ? " q8_1" : " f32");
-    std::printf("  %-44s %zu of %zu differ from one job each  %s\n", what.c_str(), diff, a.size(),
-                diff == 0 ? "ok" : "FAIL");
-    if (diff != 0) ++g_fail;
+#if defined(MAYA_USE_HIP)
+    if (!q8 && ncol >= 16) {
+        std::vector<float> ref, got;
+        ref.reserve((size_t) ncol * n);
+        got.reserve((size_t) ncol * n);
+        size_t padding_diff = 0;
+        for (int col = 0; col < ncol; ++col) {
+            const float* ref_col = a.data() + (size_t) col * ys;
+            const float* got_col = b.data() + (size_t) col * ys;
+            ref.insert(ref.end(), ref_col, ref_col + n);
+            got.insert(got.end(), got_col, got_col + n);
+            for (size_t row = (size_t) n; row < ys; ++row)
+                padding_diff += std::memcmp(ref_col + row, got_col + row, sizeof(float)) != 0;
+        }
+        close(what.c_str(), got, ref, 3e-3);
+        std::printf("  %-44s 填充区差异 %zu  %s\n", what.c_str(), padding_diff,
+                    padding_diff == 0 ? "ok" : "FAIL");
+        if (padding_diff != 0) ++g_fail;
+    } else
+#endif
+    {
+        size_t diff = 0;
+        for (size_t i = 0; i < a.size(); ++i) diff += std::memcmp(&a[i], &b[i], sizeof(float)) != 0;
+        std::printf("  %-44s %zu of %zu differ from one job each  %s\n", what.c_str(), diff, a.size(),
+                    diff == 0 ? "ok" : "FAIL");
+        if (diff != 0) ++g_fail;
+    }
     cudaFree((void*) m.trellis);
     cudaFree((void*) m.suh);
     cudaFree((void*) m.svh);
@@ -2885,7 +2907,8 @@ void mv_rows_ref(const float* w, const uint16_t* suh, const uint16_t* svh, int k
 //          TFLOPS = 2 * ncol * jobs * K * N / s、等效权重带宽 GB/s = jobs * trellis 字节数 / s。
 // 环境变量：BENCH_MV_ITERS（20）、BENCH_MV_K2（默认依次 5、4）、BENCH_MV_CB（2）、BENCH_MV_NCOL
 // （默认 1,4,8,12,16）、BENCH_MV_JOBS（默认 1,2）、BENCH_MV_ONLY（KxN 列表，逗号分隔，如 7168x2048）。
-// 内核分派开关（EXL3_WMMA_MV / EXL3_WMMA / MAYA_EXL3_WMMA）按当前设置打印在表头，切换后重跑即得加速比。
+// 内核分派开关（EXL3_WMMA_MV / EXL3_WMMA / MAYA_EXL3_WMMA）与输出块门限覆盖
+// EXL3_WMMA_MV_MIN_BLOCKS 按当前设置打印在表头，切换后重跑即得加速比。
 void bench_mv_micro() {
     auto env_int = [](const char* n, int d) {
         const char* v = std::getenv(n);
@@ -2938,12 +2961,13 @@ void bench_mv_micro() {
     CK(cudaGetDevice(&dev));
     CK(cudaGetDeviceProperties(&prop, dev));
     const char* wmv = std::getenv("EXL3_WMMA_MV");
+    const char* wmin = std::getenv("EXL3_WMMA_MV_MIN_BLOCKS");
     const char* ww = std::getenv("EXL3_WMMA");
     const char* wc = std::getenv("MAYA_EXL3_WMMA");
     std::printf("  bench mv: %s, cb %d (mul1), iters %d, tol 3.0e-03, kMaxMvCols %d, mma_supported %d, prompt_wmma %d, "
-                "EXL3_WMMA_MV=%s EXL3_WMMA=%s MAYA_EXL3_WMMA=%s\n",
+                "EXL3_WMMA_MV=%s EXL3_WMMA_MV_MIN_BLOCKS=%s EXL3_WMMA=%s MAYA_EXL3_WMMA=%s\n",
                 prop.name, cb, iters, ex::kMaxMvCols, (int) ex::mma_supported(), (int) ex::prompt_wmma(),
-                wmv ? wmv : "unset", ww ? ww : "unset", wc ? wc : "unset");
+                wmv ? wmv : "unset", wmin ? wmin : "unset", ww ? ww : "unset", wc ? wc : "unset");
     std::printf("  %5s %5s %4s %4s %4s %5s %11s %10s %11s %10s %10s %8s %7s  %s\n", "K", "N", "K2", "jobs", "ncol",
                 "split", "max_abs", "rel_l2", "ba_max", "ba_rel", "ms/call", "TFLOPS", "GB/s", "gate");
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
@@ -3528,10 +3552,11 @@ int main(int argc, char** argv) {
         test_cpu(4096, 2048, 6);
         test_cpu(2048, 4096, 6);
     }
-    // several activations at once (a verify window): the same bits as one at a time
+    // 验证窗口的多列结果对比逐列调用；HIP 的非 q8、16 列输出使用 WMMA 容差。
     for (int k2 = 2; k2 <= 16; k2 += 2) test_mv_n(512, 256, k2, 2, false, 3);
     for (int cb = 0; cb <= 1; ++cb) test_mv_n(256, 384, 8, cb, false, 5);
     for (int nc : {2, 4, 7, 16}) test_mv_n(4096, 512, 6, 2, false, nc);   // occupancy split
+    test_mv_n(4096, 7168, 5, 2, false, 16);
     test_mv_n(12288, 256, 12, 2, false, 6);                                 // k > 4096
     test_mv_n(2048, 4096, 10, 2, true, 8);                                  // q8_1 input
     for (int k2 : {4, 6, 8, 10, 16}) test_win(k2, 2, 7);

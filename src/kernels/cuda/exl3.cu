@@ -3963,6 +3963,8 @@ bool several_ok() {
     return true;
 }
 
+static bool wmma_now();
+
 bool mv(const MvJob* jobs, int n, cudaStream_t s) {
     EXL3_LEGACY(mv(jobs, n, s));
     if (n <= 0 || n > kMaxMvJobs) return false;
@@ -3990,12 +3992,19 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
         const char* v = std::getenv("EXL3_WMMA_MV");
         return v == nullptr || std::atoi(v) != 0;
     }();
+    static const int min_blocks_override = [] {
+        const char* v = std::getenv("EXL3_WMMA_MV_MIN_BLOCKS");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
+    const int min_blocks = min_blocks_override > 0 ? min_blocks_override : (sms >= 64 ? 56 : 32);
+    const bool use_wmma_mv = wmma_mv_on && wmma_now();
     MvJob scalar_jobs[kMaxMvJobs];
     int scalar_count = 0;
     const int* skip = g_skip;
     for (int j = 0; j < n; ++j) {
         const MvJob& job = jobs[j];
-        if (wmma_mv_on && wmma_now() && job.xf != nullptr && job.ncol >= 16 && supported(*job.m) &&
+        const int out_blocks = job.m->n / kCols;
+        if (use_wmma_mv && job.xf != nullptr && job.ncol >= 16 && out_blocks >= min_blocks &&
             dispatch<RunWmmaMv>(job.m->k2, job.m->cb, *job.m, job.xf, job.xf_cs, job.y, job.y_cs, job.bias,
                                 job.alpha, job.ncol, skip, s)) {
             continue;
