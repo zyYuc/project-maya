@@ -3655,10 +3655,11 @@ __global__ void combine_kernel(const float* __restrict__ ed, const float* __rest
 // share of the route's weights is below rs_w, or whose rank is >= rs_k (rs_k > 0); the top-1 is always kept.  The kept
 // weights are renormalised (DeepSeek's route weights sum to route_scale).  keep: the bit of each kept pick.
 __device__ __forceinline__ unsigned route_keep(const float* sc, const int* pick, int k, float s, float rs_w, int rs_k,
-                                               float& s_keep) {
+                                               float& s_keep, const unsigned long long* vram = nullptr,
+                                               float hp_skip_w = 0.0f, int hp_skip_min_rank = 0) {
     unsigned m = (k >= 32) ? 0xffffffffu : ((1u << k) - 1u);
     s_keep = s;
-    if ((rs_w <= 0.0f && rs_k <= 0) || k < 2) return m;
+    if ((rs_w <= 0.0f && rs_k <= 0 && hp_skip_w <= 0.0f) || k < 2) return m;
     m = 0u;
     float sk = 0.0f;
     for (int r = 0; r < k; ++r) {
@@ -3668,7 +3669,9 @@ __device__ __forceinline__ unsigned route_keep(const float* sc, const int* pick,
             const float u = sc[pick[q]];
             rank += (q != r) && (u > v || (u == v && q < r));
         }
-        const bool keep = rank == 0 || ((rs_k <= 0 || rank < rs_k) && !(rs_w > 0.0f && v < rs_w * s));
+        const bool in_vram = (vram != nullptr && vram[pick[r]] != 0ull);
+        const bool hp_drop = (hp_skip_w > 0.0f && !in_vram && rank >= hp_skip_min_rank && v < hp_skip_w * s);
+        const bool keep = rank == 0 || (!hp_drop && (rs_k <= 0 || rank < rs_k) && !(rs_w > 0.0f && v < rs_w * s));
         if (keep) m |= 1u << r, sk += v;
     }
     s_keep = sk;
@@ -3686,7 +3689,8 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
                                                             unsigned long long* plan_ptr, Req* req,
                                                             const float* __restrict__ bias_vl, unsigned vl,
                                                             int* cpu_any, float rs_w, int rs_k,
-                                                            unsigned* count, float prior) {
+                                                            unsigned* count, float prior,
+                                                            float hp_skip_w, int hp_skip_min_rank) {
     pdl_wait();
     pdl_trigger();
     __shared__ float sc[1024], bs[1024];
@@ -3735,7 +3739,7 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
         for (int r = 0; r < k; ++r) s += ((nf >> r) & 1u) ? 0.0f : sc[pick[r]];
         int cpu = 0;
         float sk;
-        const unsigned keep = route_keep(sc, pick, k, s, rs_w, rs_k, sk) & ~nf;   // (a pick with no score: dropped)
+        const unsigned keep = route_keep(sc, pick, k, s, rs_w, rs_k, sk, vram, hp_skip_w, hp_skip_min_rank) & ~nf;
         for (int r = 0; r < k; ++r) {
             const bool kept = (keep >> r) & 1u;   // (a dropped pick: no weight, off the device, not on the CPU lane)
             const float wv = kept ? sc[pick[r]] / (sk + 1e-20f) * route_scale : 0.0f;
@@ -3895,7 +3899,7 @@ __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
             for (int r = 0; r < k; ++r) s += ((nf >> r) & 1u) ? 0.0f : sc[pick[r]];
             int cpu = 0;
             float sk;
-            const unsigned keep = route_keep(sc, pick, k, s, a.rs_w, a.rs_k, sk) & ~nf;   // (a pick with no score: dropped)
+            const unsigned keep = route_keep(sc, pick, k, s, a.rs_w, a.rs_k, sk, a.vram, a.hp_skip_w, a.hp_skip_min_rank) & ~nf;
             for (int r = 0; r < k; ++r) {
                 const bool kept = (keep >> r) & 1u;
                 const float wv = kept ? sc[pick[r]] / (sk + 1e-20f) * a.route_scale : 0.0f;
@@ -4977,12 +4981,24 @@ namespace {
 struct ResidentSkip {
     float w;
     int k;
+    float hp_w;
+    int hp_min_rank;
 };
 ResidentSkip resident_skip() {
     static const ResidentSkip rs = [] {
-        ResidentSkip r{0.0f, 0};
-        if (const char* v = std::getenv("MAYA_DS4_RESIDENT_SKIP_W")) r.w = std::max(0.0f, std::min(0.9f, (float) std::atof(v)));
-        if (const char* v = std::getenv("MAYA_DS4_RESIDENT_TOPK")) r.k = std::max(0, std::min(kPicks, std::atoi(v)));
+        ResidentSkip r{0.0f, 0, 0.0f, 0};
+        auto ge = [](const char* k1, const char* k2) -> const char* {
+            if (const char* v = std::getenv(k1)) return v;
+            return std::getenv(k2);
+        };
+        if (const char* v = ge("DS4_RESIDENT_SKIP_W", "MAYA_DS4_RESIDENT_SKIP_W"))
+            r.w = std::max(0.0f, std::min(0.9f, (float) std::atof(v)));
+        if (const char* v = ge("DS4_RESIDENT_TOPK", "MAYA_DS4_RESIDENT_TOPK"))
+            r.k = std::max(0, std::min(kPicks, std::atoi(v)));
+        if (const char* v = ge("DS4_HELPER_SKIP_W", "MAYA_DS4_HELPER_SKIP_W"))
+            r.hp_w = std::max(0.0f, std::min(0.9f, (float) std::atof(v)));
+        if (const char* v = ge("DS4_HELPER_SKIP_MIN_RANK", "MAYA_DS4_HELPER_SKIP_MIN_RANK"))
+            r.hp_min_rank = std::max(0, std::min(kPicks, std::atoi(v)));
         return r;
     }();
     return rs;
@@ -4993,13 +5009,14 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl,
                    unsigned vl, int na0, int na1, Resp* resp, int* cpu_any, const unsigned* host_done,
-                   unsigned* count, float prior) {
+                   unsigned* count, float prior, bool is_mtp) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: req - the mailbox's ring slot - and the request's sequence)
     if (req == nullptr || host_done == nullptr) resp = nullptr;
     if (resp == nullptr) cpu_any = nullptr;
     const ResidentSkip rs = resident_skip();
     pdl_launch(route_publish_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, vram, x, dim, idx, w, plan_ptr, req,
-               vl != 0 ? bias_vl : nullptr, vl, cpu_any, rs.w, rs.k, count, prior > 0.0f ? prior : 0.0f);
+               vl != 0 ? bias_vl : nullptr, vl, cpu_any, rs.w, rs.k, count, prior > 0.0f ? prior : 0.0f,
+               is_mtp ? 0.0f : rs.hp_w, is_mtp ? 0 : rs.hp_min_rank);
     if (req != nullptr) pdl_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1, resp, cpu_any, host_done);
 }
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s) {
@@ -5015,6 +5032,8 @@ bool route_pair(const RoutePair& a, cudaStream_t s) {
     RoutePair b = a;
     const ResidentSkip rs = resident_skip();
     b.rs_w = rs.w, b.rs_k = rs.k;
+    b.hp_skip_w = b.is_mtp ? 0.0f : rs.hp_w;
+    b.hp_skip_min_rank = b.is_mtp ? 0 : rs.hp_min_rank;
     static const int warp_env = [] {   // DS4_ROUTE_WARP=1 (opt-in): each block's top k by one warp, the same picks
         const char* e = std::getenv("DS4_ROUTE_WARP");
         return e != nullptr && std::atoi(e) == 1 ? 1 : 0;
