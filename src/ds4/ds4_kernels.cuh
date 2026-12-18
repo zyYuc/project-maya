@@ -623,6 +623,9 @@ struct HcPost {
     int dim = 0, hc = 0;
     float* out = nullptr;
 };
+/// 融合 MoE combine 与 hc_post；约束不满足时返回 false，调用方应走原路径。
+bool combine_hc_post(const float* ed, const float* cpu, const float* sh, const Combine& c, int T, int dim,
+                     const HcPost& hp, cudaStream_t s);
 /// allreduce, and where it takes the two members' pipelined kernel (DS4_AR2) hc_post(y = x, hp) in its sums' loop -
 /// hc_post_kernel's expression on each summed value, the same bits; false where it did not (the caller runs hc_post)
 /// (DS4_LATE_POST) add_part_rows and then hc_post(y = out, hp) in one launch, the same bits; false (nothing launched) where

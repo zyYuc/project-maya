@@ -27621,6 +27621,10 @@ struct Model::Impl {
         const bool ms = !fuse && hc_mix_split_on(hs, T);   // (DS4_HC_MIX_SPLIT: hc_mix + hc_split in one launch)
         unsigned* hcc = d.hc_cnt + (hs ? kWin : 0);         // (its counters: the stream's own)
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
+        static const bool fuse_combine_post_on = [] {
+            const char* v = ds4_env("DS4_FUSE_COMBINE_POST");
+            return v != nullptr && std::strcmp(v, "1") == 0;
+        }();
         const ArGroup& ag = groups[(size_t) L0.grp].ar;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
         // (DS4_MULTI_ATTN: a multi step's rows' attention in one launch a step - attn_multi - where each conversation's
@@ -28228,10 +28232,23 @@ struct Model::Impl {
             st.cpu_ms += now_ms() - tc;
             CK(cudaMemcpyAsync(d.cpu_part, h_part, (size_t) T * D * 4, cudaMemcpyHostToDevice, s));
         }
-        combine(d.ed, ents.empty() ? nullptr : d.cpu_part, d.sh_out, cm, T, D, d.moe_out, s);
-        if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
-        ablate(d, d.moe_out, T, wp, s);
-        hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
+        bool combined_post = false;
+        if (fuse_combine_post_on && !hs && !ablate_active(d, T, wp)) {
+            HcPost hp;
+            hp.res = d.h;
+            hp.post = d.f_post;
+            hp.comb = d.f_comb;
+            hp.dim = D;
+            hp.hc = H;
+            hp.out = d.h2;
+            combined_post = combine_hc_post(d.ed, ents.empty() ? nullptr : d.cpu_part, d.sh_out, cm, T, D, hp, s);
+        }
+        if (!combined_post) {
+            combine(d.ed, ents.empty() ? nullptr : d.cpu_part, d.sh_out, cm, T, D, d.moe_out, s);
+            if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
+            ablate(d, d.moe_out, T, wp, s);
+            hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
+        }
         std::swap(d.h, d.h2);
         if (acc_dump != nullptr) {
             std::vector<float> av((size_t) T * (size_t) D);

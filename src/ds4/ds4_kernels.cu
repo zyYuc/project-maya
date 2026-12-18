@@ -3650,6 +3650,27 @@ __global__ void combine_kernel(const float* __restrict__ ed, const float* __rest
     out[(size_t) t * dim + e] = a;
 }
 
+__global__ void combine_hc_post_kernel(const float* __restrict__ ed, const float* __restrict__ cpu,
+                                       const float* __restrict__ sh, Combine cm, int dim, HcPost hp) {
+    pdl_wait();
+    pdl_trigger();
+    const int e = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (e >= dim) return;
+    float y = 0.0f;
+    for (int j = 0; j < cm.n[t]; ++j) y += cm.w[t][j] * ed[(size_t) cm.row[t][j] * dim + e];
+    if (cpu != nullptr && cm.cpu[t]) y += cpu[(size_t) t * dim + e];
+    if (sh != nullptr) y += sh[(size_t) t * dim + e];
+    const float* res = hp.res + (size_t) t * hp.hc * dim;
+    const float* post = hp.post + (size_t) t * 8;
+    const float* comb = hp.comb + (size_t) t * 64;
+    float* out = hp.out + (size_t) t * hp.hc * dim;
+    for (int k = 0; k < hp.hc; ++k) {
+        float v = post[k] * y;
+        for (int j = 0; j < hp.hc; ++j) v += comb[j * hp.hc + k] * res[(size_t) j * dim + e];
+        out[(size_t) k * dim + e] = v;
+    }
+}
+
 // MAYA_DS4_RESIDENT_SKIP_W / _TOPK (CHANGES THE ANSWERS - Turbo; 0 = off): which of a token's k routed experts the
 // decode keeps, wherever they live (VRAM too).  Rank = the weight order (sc, ties by pick order).  Dropped: a pick whose
 // share of the route's weights is below rs_w, or whose rank is >= rs_k (rs_k > 0); the top-1 is always kept.  The kept
@@ -6471,6 +6492,15 @@ void gather_cols(const uint8_t* src, size_t pitch, size_t col0, size_t width, in
 void combine(const float* ed, const float* cpu, const float* sh, const Combine& c, int T, int dim, float* out,
              cudaStream_t s) {
     pdl_launch(combine_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, ed, cpu, sh, c, dim, out);
+}
+bool combine_hc_post(const float* ed, const float* cpu, const float* sh, const Combine& c, int T, int dim,
+                     const HcPost& hp, cudaStream_t s) {
+    if (ed == nullptr || T < 1 || T > kWin || dim < 1 || hp.dim != dim || hp.hc < 1 || hp.hc > 8 || hp.res == nullptr ||
+        hp.post == nullptr || hp.comb == nullptr || hp.out == nullptr)
+        return false;
+    graphs::Dyn dyn;
+    pdl_launch(combine_hc_post_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, ed, cpu, sh, c, dim, hp);
+    return true;
 }
 
 void xfer_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaStream_t s) {
