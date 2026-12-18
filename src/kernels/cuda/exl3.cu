@@ -3235,6 +3235,45 @@ template <int K2, int cb> struct RunHipRows {
             (m, x, ldx, rows, y, ldy, beta);
     }
 };
+#if defined(MAYA_USE_HIP) && defined(EXL3_WMMA)
+template <int K2, int cb>
+__global__ void __launch_bounds__(kThreads) wmma_rows_kernel(Mat m, const uint16_t* x, int ldx, int rows,
+                                                             float* y, int ldy, float beta) {
+    __shared__ __align__(16) WmmaSmem11<K2, 16> sm;
+    const int row = blockIdx.x * 16;
+    const int nc = min(16, rows - row);
+    const int warp = threadIdx.x >> 5;
+    XinHalf in[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j)
+        if (warp + j * 8 < nc) in[j].h = x + (size_t) (row + warp + j * 8) * ldx;
+    block_gemm_w<K2, cb, 16, 16>(m.trellis, m.ld > 0 ? m.ld : m.n / 16, blockIdx.y * 8, 0, m.k, in,
+                                 m.suh, nc, sm);
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int r = warp + j * 8;
+        if (r < nc) {
+            const int lane = threadIdx.x & 31;
+            float v[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = sm.out[r * kCols + lane * 4 + i];
+            had128(v, lane);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int c = blockIdx.y * kCols + lane * 4 + i;
+                float* dst = y + (size_t) (row + r) * ldy + c;
+                const float value = v[i] * h2f(m.svh[c]);
+                *dst = beta == 0.0f ? value : value + beta * *dst;
+            }
+        }
+    }
+}
+template <int K2, int cb> struct RunWmmaRows {
+    static void run(const Mat& m, const uint16_t* x, int ldx, int rows, float* y, int ldy, float beta, cudaStream_t s) {
+        wmma_rows_kernel<K2, cb><<<dim3((rows + 15) / 16, m.n / kCols), kThreads, 0, s>>>(m, x, ldx, rows, y, ldy, beta);
+    }
+};
+#endif
 
 // ---------------------------------------------------------------- dispatch
 // F(K2, cb) for K 1..8 (K2 = 2 K) and the three codebooks, and for the half-integer K 1.5 / 2.5 / 3.5 (K2 3, 5, 7)
@@ -4612,6 +4651,17 @@ void gemm_rows(const Mat& m, const uint16_t* x16, int ldx, int rows, float* y, i
     launch_check("gemm_rows");
 #else
     if (rows <= 0) return;
+#if defined(EXL3_WMMA)
+    static const bool gemm_wmma_on = [] {
+        const char* v = std::getenv("EXL3_WMMA_GEMM");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (gemm_wmma_on && rows >= 16 && wmma_now() && supported(m) &&
+        dispatch<RunWmmaRows>(m.k2, m.cb, m, x16, ldx, rows, y, ldy, beta, s)) {
+        launch_check("HIP gemm_rows WMMA");
+        return;
+    }
+#endif
     if (!supported(m) || !dispatch<RunHipRows>(m.k2, m.cb, m, x16, ldx, rows, y, ldy, beta, s)) {
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
         return;
