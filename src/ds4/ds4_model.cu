@@ -2019,14 +2019,22 @@ struct Model::Impl {
     // and combining indices belong to that stage, even when all stages use the same helper.
     std::vector<HelperPrompt> hp_by_dev;
     std::mutex hp_submit_mu;
+    // 判断某层是否支持 DS4_HELPER_PROMPT 就地预填充：
+    // - GGUF 保持原有单卡（l.nm == 1）限制逐 bit 不变；
+    // - EXL3 的 helper 池始终保存完整未切分（g.ff）的专家 blob，支持单卡及 TP（如双 7900 XT TP2 + 8060S）
+    bool hp_layer_supported(const Layer& l) const {
+        return !l.mtp && l.n_cls == 1 && (pk.gguf ? (l.nm == 1) : (l.lay.fmt == 0 && l.nm >= 1));
+    }
     bool hp_active() const {
-        return hp_want && helper_id >= 0 && helper_n > 0 && pk.gguf && !rh_lead &&
-               (devs.size() == 1 || (adaptive_helper() && !devs.empty())) &&
-               !chunk_par() && !helper_dead.load(std::memory_order_relaxed);
+        if (!hp_want || helper_id < 0 || helper_n <= 0 || rh_lead || chunk_par() ||
+            helper_dead.load(std::memory_order_relaxed))
+            return false;
+        if (pk.gguf) return devs.size() == 1 || (adaptive_helper() && !devs.empty());
+        return !devs.empty();
     }
     bool hp_layer_ok(const Layer& L0, const Chunk& c) const {
-        return hp_active() && L0.hp_n > 0 && L0.hp_base != nullptr && L0.hp_vs_dev != nullptr && !L0.mtp &&
-               L0.nm == 1 && L0.n_cls == 1 && !(c.acc64 != nullptr && chunk_par());
+        return hp_active() && L0.hp_n > 0 && L0.hp_base != nullptr && L0.hp_vs_dev != nullptr &&
+               hp_layer_supported(L0) && !(c.acc64 != nullptr && chunk_par());
     }
     bool helper_direct_on(const Layer& l) const {
         return hd_want && !rh_lead && helper_id >= 0 && l.dev >= 0 && (size_t) l.dev < hd_ones_dev.size() &&
@@ -15129,9 +15137,14 @@ struct Model::Impl {
         int cur = 0;
         cudaGetDevice(&cur);
         const unsigned long long zero = 0ull, at = (unsigned long long) region;
+        const int hp_s = (!l.hp_slot.empty() && l.hp_vs_dev != nullptr) ? l.hp_slot[(size_t) out] : -1;
+        const int hp_miss = l.hp_n;
         bool ok = cudaSetDevice(helper_id) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess &&
                   cudaMemcpy(l.helper_tab + out, &zero, 8, cudaMemcpyHostToDevice) == cudaSuccess;
+        if (ok && hp_s >= 0)
+            ok = cudaMemcpy(l.hp_vs_dev + out, &hp_miss, 4, cudaMemcpyHostToDevice) == cudaSuccess;
         l.helper[(size_t) out] = nullptr;   // (from here the helper never takes `out`: the CPU lane reads its file)
+        if (hp_s >= 0) l.hp_slot[(size_t) out] = -1;
         ok = ok && cudaMemcpy(region, xch_pin, l.blob, cudaMemcpyHostToDevice) == cudaSuccess;
         if (ok && check_swaps) {   // (DS4_CHECK_SWAPS: the pool's new blob read back - into pinned memory - as written)
             ok = cudaMemcpy(xch_half, region, l.blob, cudaMemcpyDeviceToHost) == cudaSuccess &&
@@ -15141,6 +15154,8 @@ struct Model::Impl {
                          l.il, in, out, ok ? "the pool's copy matches the model file" : "the pool's copy DIFFERS");
         }
         ok = ok && cudaMemcpy(l.helper_tab + in, &at, 8, cudaMemcpyHostToDevice) == cudaSuccess;
+        if (ok && hp_s >= 0)
+            ok = cudaMemcpy(l.hp_vs_dev + in, &hp_s, 4, cudaMemcpyHostToDevice) == cudaSuccess;
         cudaSetDevice(cur);
         if (!ok) {
             (void) cudaGetLastError();
@@ -15151,6 +15166,7 @@ struct Model::Impl {
             return false;
         }
         l.helper[(size_t) in] = region;
+        if (hp_s >= 0) l.hp_slot[(size_t) in] = hp_s;
         ++pool_done;
         return true;
     }
@@ -15232,9 +15248,14 @@ struct Model::Impl {
         cudaGetDevice(&cur);
         bool ok = xch_pins(l) && vram_blob(l, l.spare_vram, xch_pin);
         const unsigned long long zero = 0ull, at = (unsigned long long) region;
+        const int hp_s = (!l.hp_slot.empty() && l.hp_vs_dev != nullptr) ? l.hp_slot[(size_t) sw.in] : -1;
+        const int hp_miss = l.hp_n;
         ok = ok && cudaSetDevice(helper_id) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess &&
              cudaMemcpy(l.helper_tab + sw.in, &zero, 8, cudaMemcpyHostToDevice) == cudaSuccess;
+        if (ok && hp_s >= 0)
+            ok = cudaMemcpy(l.hp_vs_dev + sw.in, &hp_miss, 4, cudaMemcpyHostToDevice) == cudaSuccess;
         l.helper[(size_t) sw.in] = nullptr;   // (from here the helper never takes `in`: VRAM has it)
+        if (hp_s >= 0) l.hp_slot[(size_t) sw.in] = -1;
         ok = ok && cudaMemcpy(region, xch_pin, l.blob, cudaMemcpyHostToDevice) == cudaSuccess;
         if (ok && check_swaps) {   // (DS4_CHECK_SWAPS: the pool's new blob read back, and against the model file)
             xch_back.resize(l.blob);
@@ -15253,6 +15274,8 @@ struct Model::Impl {
                          sw.out, ok ? "the pool's copy matches the model file" : "the pool's copy DIFFERS");
         }
         ok = ok && cudaMemcpy(l.helper_tab + sw.out, &at, 8, cudaMemcpyHostToDevice) == cudaSuccess;
+        if (ok && hp_s >= 0)
+            ok = cudaMemcpy(l.hp_vs_dev + sw.out, &hp_s, 4, cudaMemcpyHostToDevice) == cudaSuccess;
         cudaSetDevice(cur);
         if (!ok) {   // (the table and the pool may disagree: the CPU lane takes every pool pick from now on)
             (void) cudaGetLastError();
@@ -15263,6 +15286,7 @@ struct Model::Impl {
             return;
         }
         l.helper[(size_t) sw.out] = region;
+        if (hp_s >= 0) l.hp_slot[(size_t) sw.out] = hp_s;
         ++xch_done;
         if (check_swaps) {   // (DS4_CHECK_SWAPS: the helper's table on the device as the host's, no expert in both)
             std::vector<unsigned long long> t((size_t) l.n_exp);
@@ -17594,7 +17618,7 @@ struct Model::Impl {
             helper_allocs.push_back(p);
             ok = cudaMemcpy(p, t.data(), t.size() * 8, cudaMemcpyHostToDevice) == cudaSuccess;
             l.helper_tab = (unsigned long long*) p;
-            if (ok && hp_want && l.hp_n > 0 && l.nm == 1 && l.n_cls == 1 && !l.mtp) {
+            if (ok && hp_want && l.hp_n > 0 && hp_layer_supported(l)) {
                 std::vector<int> vs((size_t) l.n_exp, l.hp_n);
                 for (int e = 0; e < l.n_exp; ++e)
                     if (l.hp_slot[(size_t) e] >= 0) vs[(size_t) e] = l.hp_slot[(size_t) e];
@@ -18634,9 +18658,12 @@ struct Model::Impl {
         for (int i = 0; i <= nh; ++i) bh[(size_t) i] = b_all[hp_v0 + i] - base_row;
         int cur = 0;
         cudaGetDevice(&cur);
+        const bool is_exl3 = L0.lay.fmt != gg::kFmtMXFP4;
+        const int e0 = is_exl3 ? x3::launch_errors() : 0;
         bool ok = cudaSetDevice(helper_id) == cudaSuccess;
         if (ok) {
-            const int D = g.dim, FF = L0.ffn;
+            // helper 池始终存放完整未切分的专家权重（n_ff == g.ff），即使主卡处于 TP2（L0.ffn == g.ff / 2）
+            const int D = g.dim, FF = g.ff;
             cudaStream_t hs = helper_st;
             float* hx = (helper_integrated && !hp_f16) ? hp.h_x : hp.d_x;
             int* hridx = helper_integrated ? hp.h_ridx : hp.d_ridx;
@@ -18654,19 +18681,17 @@ struct Model::Impl {
             }
             if (ok) {
                 if (hp_f16) {
-                    bool has_light = false;
-                    for (int i = 0; i < nh; ++i) {
+                    // EXL3 的 x3::set_gate_up 始终读取 F32 激活 hx；GGUF 仅在存在 <= 16 行轻专家时需要 F32 hx
+                    bool need_f32 = is_exl3;
+                    for (int i = 0; i < nh && !need_f32; ++i) {
                         const int r = bh[(size_t) i + 1] - bh[(size_t) i];
-                        if (r > 0 && r <= 16) {
-                            has_light = true;
-                            break;
-                        }
+                        if (r > 0 && r <= 16) need_f32 = true;
                     }
-                    if (has_light) {
+                    if (need_f32) {
                         const size_t n = (size_t) T * D;
                         hp_f16_to_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, hs>>>(hx16, hx, n);
                     }
-                } else {
+                } else if (!is_exl3) {
                     x3::rows_f16(hx, D, nullptr, T, D, hx16, hs);
                 }
                 moe_sort(hridx, T, L0.k_exp, L0.hp_vs_dev, nh + 1, hp.bounds, hp.row_tok, hp.pos, hs);
@@ -18683,10 +18708,6 @@ struct Model::Impl {
                 for (int i = i0; i < j; ++i) max_rows = std::max(max_rows, bh[(size_t) i + 1] - bh[(size_t) i]);
                 if (nrows > 0) {
                     x3::SetArgs sa;
-#if defined(MAYA_USE_HIP)
-                    gg::iq::MmqRowsScope mmq_rows(nrows, bh.data() + i0);
-                    gg::iq::FusedScratchScope fused_x(hp.y, (size_t) rcap * D * sizeof(float));
-#endif
                     sa.wbase = L0.hp_base + (size_t) i0 * stride;
                     sa.stride = stride;
                     sa.lay = L0.lay;
@@ -18697,8 +18718,18 @@ struct Model::Impl {
                     sa.n_embd = D;
                     sa.n_ff = FF;
                     sa.limit = g.lim;
-                    gg::set_gate_up(sa, hx, D, hp.row_tok + a, hp.h16, FF, hs, hx16);
-                    gg::set_down(sa, hp.h16, FF, hp.y, D, hs);
+                    if (!is_exl3) {
+#if defined(MAYA_USE_HIP)
+                        gg::iq::MmqRowsScope mmq_rows(nrows, bh.data() + i0);
+                        gg::iq::FusedScratchScope fused_x(hp.y, (size_t) rcap * D * sizeof(float));
+#endif
+                        gg::set_gate_up(sa, hx, D, hp.row_tok + a, hp.h16, FF, hs, hx16);
+                        gg::set_down(sa, hp.h16, FF, hp.y, D, hs);
+                    } else {
+                        // EXL3：HIP 下 8060S (gfx1151) 会自动命中 RunWmmaGateUp / RunWmmaDown RDNA3 WMMA 路径
+                        x3::set_gate_up(sa, hx, D, hp.row_tok + a, hp.h16, FF, hs);
+                        x3::set_down(sa, hp.h16, FF, hp.y, D, hs);
+                    }
                     moe_combine(hout, hp.y, hp.pos, hrw, T, L0.k_exp, a, a + nrows, D, hs);
                 }
                 i0 = j;
@@ -18711,7 +18742,7 @@ struct Model::Impl {
             } else if (ok && !helper_integrated)
                 ok = cudaMemcpyAsync(hp.h_out, hout, (size_t) T * D * 4, cudaMemcpyDeviceToHost, hs) == cudaSuccess;
             if (ok) ok = cudaEventRecord(hp.ev_done, hs) == cudaSuccess;
-            ok = ok && cudaGetLastError() == cudaSuccess;
+            ok = ok && cudaGetLastError() == cudaSuccess && (!is_exl3 || x3::launch_errors() == e0);
         }
         cudaSetDevice(cur);
         if (!ok) {
@@ -22435,7 +22466,8 @@ struct Model::Impl {
         if (!hc_mix_chunk(d, c, c.h, l.hcf_fn, T, c.mix, err)) return false;
         hc_split(c.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, c.f_pre, c.f_post, c.f_comb, s);
         hc_pre_norm(c.h, c.a_pre, l.ffn_norm, D, H, T, g.eps, c.x, s);
-        const bool hpp = mi == 0 && hp_layer_ok(L0, c);
+        const bool hp_layer = hp_layer_ok(L0, c);
+        const bool hpp = mi == 0 && hp_layer;
         HelperPrompt* stage = hpp ? &hp_by_dev[(size_t) l.dev] : nullptr;
         // A single conversation never runs a decode window beside this chunk.
         // Both events are complete before the side stream drain below returns.
@@ -22471,7 +22503,8 @@ struct Model::Impl {
         }
         if (hpp && !side && !hp_ensure(*stage, d, c.C, err)) return false;
         const int hp_v0 = L0.pv_n + (int) L0.host_list.size();
-        const int n_vs = hp_v0 + (hpp ? L0.hp_n : 0);
+        // TP 组所有成员的 vs_pin 都会将 helper 专家映射到 [hp_v0, hp_v0 + L0.hp_n)，因此各成员均需使用一致的 n_vs
+        const int n_vs = hp_v0 + (hp_layer ? L0.hp_n : 0);
         if (l.n_exp <= 512) {
             VsPack512 vp{};
             std::memcpy(vp.v, l.vs_pin, (size_t) l.n_exp * 4);
@@ -22702,7 +22735,7 @@ struct Model::Impl {
         const bool hp_on = hp_active();
         for (Layer& l : L) {
             if (l.mtp || l.vs_pin == nullptr) continue;
-            const bool use_hp = hp_on && l.hp_n > 0 && l.hp_base != nullptr && l.hp_vs_dev != nullptr && l.nm == 1 && l.n_cls == 1;
+            const bool use_hp = hp_on && l.hp_n > 0 && l.hp_base != nullptr && l.hp_vs_dev != nullptr && hp_layer_supported(l);
             l.host_list.clear();
             for (int e = 0; e < l.n_exp; ++e)
                 if (l.slot[(size_t) e] < 0 || l.slot[(size_t) e] >= l.pv_n) {
@@ -23736,11 +23769,38 @@ struct Model::Impl {
             int sampled = 0, res = 0, held = 0, seen = 0;
             const bool in_place = pm_in_place(l);
             const int step = std::max(1, nc / 32);
+            const bool is_exl3 = l.lay.fmt != gg::kFmtMXFP4;
+            const bool hp_on = hp_active() && hp_layer_supported(l) && l.hp_n > 0 && l.hp_base != nullptr &&
+                               l.hp_vs_dev != nullptr && !l.hp_slot.empty();
+            const bool helper_alive = !helper_dead.load(std::memory_order_relaxed);
             for (int e = 0; e < l.n_exp; ++e) {
                 if (l.slot[(size_t) e] >= 0 || seen++ % step != 0) continue;
-                bool r = !l.ram.empty() && l.ram[(size_t) e] >= 0;
-                held += r && in_place;
-                if (!r) {
+                const bool in_ram = !l.ram.empty() && l.ram[(size_t) e] >= 0;
+                bool r = in_ram;
+                held += in_ram && in_place;
+                if (!r && is_exl3) {
+                    // EXL3 辅助池（如 8060S）中的常驻专家：在 windows 路径直接由 helper GPU 计算，
+                    // 在 forward_chunks 路径若开启 DS4_FLOW_HELPER 或 DS4_HELPER_PROMPT 也无需访问磁盘，计为常驻（非冷盘）
+                    if (helper_alive && helper_owned(l, e) &&
+                        (flow_helper || (hp_on && l.hp_slot[(size_t) e] >= 0))) {
+                        r = true;
+                    } else if (!file_experts) {
+                        r = true;
+                    } else {
+                        // 参照 warm_after 的 EXL3 只读 mmap 区间检查：跳过跨文件拆分的 esplit 并校验 pk.maps 边界
+                        if ((size_t) e < l.esplit.size() && l.esplit[(size_t) e]) continue;
+                        if ((size_t) e >= l.region_file.size() || (size_t) e >= l.region_off.size() ||
+                            (size_t) e >= l.region_bytes.size())
+                            continue;
+                        const int fi = l.region_file[(size_t) e];
+                        const uint64_t off = l.region_off[(size_t) e];
+                        const size_t bytes = (size_t) l.region_bytes[(size_t) e];
+                        if (fi < 0 || (size_t) fi >= pk.maps.size() || pk.maps[(size_t) fi].first == nullptr ||
+                            bytes == 0 || off > pk.maps[(size_t) fi].second || bytes > pk.maps[(size_t) fi].second - off)
+                            continue;
+                        r = os::resident_sampled(file_part(l, e), bytes, 2);
+                    }
+                } else if (!r) {
                     r = true;
                     for (int p = 0; p < 3 && r; ++p) r = os::resident_sampled(mx_mat(l, e, p), mx_part_bytes(l, p), 2);
                 }
