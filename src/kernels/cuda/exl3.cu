@@ -3237,6 +3237,38 @@ template <int K2, int cb> struct RunHipRows {
 };
 #if defined(MAYA_USE_HIP)
 template <int K2, int cb>
+__global__ void __launch_bounds__(kThreads) wmma_mv_kernel(Mat m, const float* x, size_t x_cs, float* y,
+                                                            size_t y_cs, const float* bias, float alpha, int ncol,
+                                                            const int* skip) {
+    __shared__ __align__(32) WmmaSmem11<K2, 16> sm;
+    if (skip != nullptr && *skip != 0) return;
+    const int c0 = blockIdx.x * 16;
+    const int nc = min(16, ncol - c0);
+    const int warp = threadIdx.x >> 5;
+    Xin in[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j)
+        if (warp + j * 8 < nc) in[j].f = x + (size_t) (c0 + warp + j * 8) * x_cs;
+    block_gemm_w<K2, cb, K2, 16, false, true>(m.trellis, m.ld > 0 ? m.ld : m.n / 16, blockIdx.y * 8, 0, m.k, in,
+                                              m.suh, nc, sm);
+    const float* block_bias = bias != nullptr ? bias + blockIdx.y * kCols : nullptr;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int r = warp + j * 8;
+        if (r < nc)
+            epilogue(sm.out + r * kCols, m.svh + blockIdx.y * kCols, alpha, block_bias,
+                     y + (size_t) (c0 + r) * y_cs + blockIdx.y * kCols);
+    }
+}
+template <int K2, int cb> struct RunWmmaMv {
+    static void run(const Mat& m, const float* x, size_t x_cs, float* y, size_t y_cs, const float* bias, float alpha,
+                    int ncol, const int* skip, cudaStream_t s) {
+        wmma_mv_kernel<K2, cb><<<dim3((ncol + 15) / 16, m.n / kCols), kThreads, 0, s>>>(m, x, x_cs, y, y_cs, bias,
+                                                                                       alpha, ncol, skip);
+    }
+};
+
+template <int K2, int cb>
 __global__ void __launch_bounds__(kThreads) wmma_rows_kernel(Mat m, const uint16_t* x, int ldx, int rows,
                                                              float* y, int ldy, float beta) {
     __shared__ __align__(32) WmmaSmem11<K2, 16> sm;
@@ -3878,6 +3910,8 @@ int mv_cols(const Mat& m) {
     if (!supported(m)) return 0;
 #if !defined(MAYA_USE_HIP)
     if (use_legacy()) return 4;   // (v1.1.8's kernels: the runs of four their callers have always used)
+#else
+    return kMaxMvCols;
 #endif
     const int S = mv_splits(m);
     if (S <= 0) return 0;
@@ -3951,6 +3985,30 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
             return false;
         }
     }
+#if defined(MAYA_USE_HIP)
+    static const bool wmma_mv_on = [] {
+        const char* v = std::getenv("EXL3_WMMA_MV");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    MvJob scalar_jobs[kMaxMvJobs];
+    int scalar_count = 0;
+    const int* skip = g_skip;
+    for (int j = 0; j < n; ++j) {
+        const MvJob& job = jobs[j];
+        if (wmma_mv_on && wmma_now() && job.xf != nullptr && job.ncol >= 16 && supported(*job.m) &&
+            dispatch<RunWmmaMv>(job.m->k2, job.m->cb, *job.m, job.xf, job.xf_cs, job.y, job.y_cs, job.bias,
+                                job.alpha, job.ncol, skip, s)) {
+            continue;
+        }
+        scalar_jobs[scalar_count++] = job;
+    }
+    if (scalar_count == 0) {
+        launch_check("HIP mv WMMA");
+        return true;
+    }
+    jobs = scalar_jobs;
+    n = scalar_count;
+#endif
     // each job's call_groups (mv_split): the output blocks of the call's jobs of its code - of its shape too where an SM
     // keeps fewer than three
     int cg[kMaxMvJobs] = {};
