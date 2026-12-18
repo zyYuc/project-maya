@@ -3483,13 +3483,13 @@ void bench_win_experts() {
                 mv_rows_ref(wu.data(), reinterpret_cast<const uint16_t*>(b + lay[c].suh[1]),
                             reinterpret_cast<const uint16_t*>(b + lay[c].svh[1]), E, F, xr, rows, u);
                 h.resize((size_t) rows * F);
-                for (size_t i = 0; i < h.size(); ++i) h[i] = swiglu_ref(g[i], u[i], limit);
+                for (size_t i = 0; i < h.size(); ++i) h[i] = bench_swiglu_ref(g[i], u[i], limit);
                 mv_rows_ref(wd.data(), reinterpret_cast<const uint16_t*>(b + lay[c].suh[2]),
                             reinterpret_cast<const uint16_t*>(b + lay[c].svh[2]), F, E, h, rows, dn);
                 for (int i = 0; i < rows; ++i) {
                     const int d = ents[(size_t) i].dist, idx = ents[(size_t) i].idx, t = ents[(size_t) i].t;
-                    const double pw = (double) plan_w[d][(size_t) idx];
-                    for (int j = 0; j < E; ++j) acc[d][(size_t) t * E + j] += pw * (double) dn[(size_t) i * E + j];
+                    const double pwv = (double) pw[d][(size_t) idx];
+                    for (int j = 0; j < E; ++j) acc[d][(size_t) t * E + j] += pwv * (double) dn[(size_t) i * E + j];
                 }
             }
             std::vector<float> refs[2];
