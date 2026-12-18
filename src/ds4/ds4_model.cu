@@ -706,6 +706,7 @@ std::vector<float> rope_freqs(int dim, int original, double base, double factor,
 // ------------------------------------------------------------------ devices, layers
 struct Dev {
     int id = 0;
+    unsigned fuse_ar_post_modes = 0;
     cudaStream_t st = nullptr;
     cudaEvent_t ev = nullptr;
     // a window's hc_mix + hc_split beside the layer (their results are read only at its hc_post; the pre norm takes the
@@ -1683,6 +1684,10 @@ struct Model::Impl {
     // DS4_AR_POST=1 (opt-in): the attention's hc_post in its all-reduce's sums (allreduce_post, DS4_AR2's two members) -
     // hc_post_kernel's expression on each summed value, the same bits, a launch fewer; not with hc_side or ablation
     bool ar_post = false;
+    bool fuse_ar_post_on = [] {
+        const char* value = ds4_env("DS4_FUSE_AR_POST");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
     // DS4_LATE_POST=1 (opt-in): the late answer's add (add_part_rows) and the MoE's hc_post in one launch (late_post), the
     // same bits; not with hc_side or ablation
     bool late_post_on = false;
@@ -4209,6 +4214,11 @@ struct Model::Impl {
             Dev& d = devs[i];
             d.id = ids[i];
             CK(cudaSetDevice(d.id));
+            if (fuse_ar_post_on) {
+                d.fuse_ar_post_modes = hc_post_reduce_modes();
+                std::fprintf(stderr, "ds4: GPU%d DS4_FUSE_AR_POST modes=%u (host=1 ar2=2 ar2_f16=4 peer=8)\n",
+                             d.id, d.fuse_ar_post_modes);
+            }
             // the layers' streams at the device's greatest priority: the expert cache's and the prompt path's other
             // streams (the least, the default) never hold a multiprocessor a layer's kernel could take.
             // DS4_STREAM_PRIO=0: the default priority; =1: the greatest on every device. Unset: the greatest except on
@@ -22030,6 +22040,20 @@ struct Model::Impl {
 #endif
         allreduce(buf, n, ag, mi, ++d.ar_seq, d.xcnt, s);
     }
+    bool window_allreduce_post(Dev& d, float* buf, int n, int mi, const ArGroup& ag, cudaStream_t s,
+                               const HcPost& hp, bool keep_post = false) {
+#if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
+        Group& group = groups[(size_t) d.grp];
+        if (window_peer(d, n)) {
+            bool fused = false;
+            if (!allreduce_peer_post(buf, n, group.peer_ar[(size_t) mi], mi, ++d.ar_seq, s, hp,
+                                     d.fuse_ar_post_modes, fused))
+                peer_ar_failed.store(true, std::memory_order_relaxed);
+            return fused;
+        }
+#endif
+        return allreduce_hc_post(buf, n, ag, mi, ++d.ar_seq, d.xcnt, s, hp, d.fuse_ar_post_modes, keep_post);
+    }
     // a chunk's sum over its group: three members or more through the copy engines (allreduce_dma, c.y its scratch:
     // free between the MoE's sets), or (Group::hred) summed on the host; unless DS4_AR_DMA=0
     void chunk_allreduce(Dev& d, Chunk& c, const ArGroup& ab, int mi, int n, cudaStream_t s) {
@@ -27621,10 +27645,6 @@ struct Model::Impl {
         const bool ms = !fuse && hc_mix_split_on(hs, T);   // (DS4_HC_MIX_SPLIT: hc_mix + hc_split in one launch)
         unsigned* hcc = d.hc_cnt + (hs ? kWin : 0);         // (its counters: the stream's own)
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
-        static const bool fuse_combine_post_on = [] {
-            const char* v = ds4_env("DS4_FUSE_COMBINE_POST");
-            return v != nullptr && std::strcmp(v, "1") == 0;
-        }();
         const ArGroup& ag = groups[(size_t) L0.grp].ar;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
         // (DS4_MULTI_ATTN: a multi step's rows' attention in one launch a step - attn_multi - where each conversation's
@@ -27785,8 +27805,16 @@ struct Model::Impl {
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         bool ap = false;   // (DS4_AR_POST: hc_post done in the all-reduce)
         if (nm > 1) {
-            // (DS4_HIP_PEER_AR_DECODE: a window the peer pool takes goes there - its kernel sums alone, hc_post below)
-            if (ar_post && !hs && !ablate_active(d, T, wp) && !window_peer(d, T * D)) {
+            if (fuse_ar_post_on && !hs && !ablate_active(d, T, wp)) {
+                HcPost hp;
+                hp.res = d.h;
+                hp.post = d.a_post;
+                hp.comb = d.a_comb;
+                hp.dim = D;
+                hp.hc = H;
+                hp.out = d.h2;
+                ap = window_allreduce_post(d, d.ao, T * D, mi, ag, s, hp, ar_post);
+            } else if (ar_post && !hs && !ablate_active(d, T, wp) && !window_peer(d, T * D)) {
                 HcPost hp;
                 hp.res = d.h;
                 hp.post = d.a_post;
@@ -28075,7 +28103,20 @@ struct Model::Impl {
             }
             if (mi == 0) st.experts += (int64_t) T * l.k_exp;
             if (mi == 0 && l.mtp) st.draft_experts += (int64_t) T * l.k_exp;
-            if (nm > 1) window_allreduce(d, d.moe_out, T * D, mi, ag, s);
+            bool fp = false;
+            if (nm > 1) {
+                if (fuse_ar_post_on && !late && !hs && !ablate_active(d, T, wp)) {
+                    HcPost hp;
+                    hp.res = d.h;
+                    hp.post = d.f_post;
+                    hp.comb = d.f_comb;
+                    hp.dim = D;
+                    hp.hc = H;
+                    hp.out = d.h2;
+                    fp = window_allreduce_post(d, d.moe_out, T * D, mi, ag, s, hp);
+                } else
+                    window_allreduce(d, d.moe_out, T * D, mi, ag, s);
+            }
             if (late) {   // (DS4_MOE_LATE_PART: every member, the answer's rows onto the group's sums)
                 // (DS4_ATTN_PF: the wait reads the next layer's weights ahead beside it - the same results)
                 const PfSet* ps = attn_pf != 0 && T <= kWin && (size_t) L0.il < pf_sets.size() &&
@@ -28101,7 +28142,7 @@ struct Model::Impl {
             if (late && !lp) add_part_rows(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, s);
             if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
             ablate(d, d.moe_out, T, wp, s);
-            if (!lp) hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
+            if (!lp && !fp) hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
             std::swap(d.h, d.h2);
             if (acc_dump != nullptr) {
                 std::vector<float> av((size_t) T * (size_t) D);
@@ -28232,23 +28273,10 @@ struct Model::Impl {
             st.cpu_ms += now_ms() - tc;
             CK(cudaMemcpyAsync(d.cpu_part, h_part, (size_t) T * D * 4, cudaMemcpyHostToDevice, s));
         }
-        bool combined_post = false;
-        if (fuse_combine_post_on && !hs && !ablate_active(d, T, wp)) {
-            HcPost hp;
-            hp.res = d.h;
-            hp.post = d.f_post;
-            hp.comb = d.f_comb;
-            hp.dim = D;
-            hp.hc = H;
-            hp.out = d.h2;
-            combined_post = combine_hc_post(d.ed, ents.empty() ? nullptr : d.cpu_part, d.sh_out, cm, T, D, hp, s);
-        }
-        if (!combined_post) {
-            combine(d.ed, ents.empty() ? nullptr : d.cpu_part, d.sh_out, cm, T, D, d.moe_out, s);
-            if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
-            ablate(d, d.moe_out, T, wp, s);
-            hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
-        }
+        combine(d.ed, ents.empty() ? nullptr : d.cpu_part, d.sh_out, cm, T, D, d.moe_out, s);
+        if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
+        ablate(d, d.moe_out, T, wp, s);
+        hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
         if (acc_dump != nullptr) {
             std::vector<float> av((size_t) T * (size_t) D);

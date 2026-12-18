@@ -623,9 +623,10 @@ struct HcPost {
     int dim = 0, hc = 0;
     float* out = nullptr;
 };
-/// 融合 MoE combine 与 hc_post；约束不满足时返回 false，调用方应走原路径。
-bool combine_hc_post(const float* ed, const float* cpu, const float* sh, const Combine& c, int T, int dim,
-                     const HcPost& hp, cudaStream_t s);
+enum HcPostReduceMode : unsigned { kHcPostHost = 1, kHcPostAr2 = 2, kHcPostAr2F16 = 4, kHcPostPeer = 8 };
+unsigned hc_post_reduce_modes();
+bool allreduce_hc_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
+                       const HcPost& hp, unsigned modes, bool keep_post = false);
 /// allreduce, and where it takes the two members' pipelined kernel (DS4_AR2) hc_post(y = x, hp) in its sums' loop -
 /// hc_post_kernel's expression on each summed value, the same bits; false where it did not (the caller runs hc_post)
 /// (DS4_LATE_POST) add_part_rows and then hc_post(y = out, hp) in one launch, the same bits; false (nothing launched) where
@@ -666,6 +667,8 @@ struct PeerAr {
     uint64_t timeout_ticks = 0; // HIP wall_clock64 ticks, calibrated with hipDeviceAttributeWallClockRate.
 };
 bool allreduce_peer(float* x, int n, const PeerAr& a, int mi, unsigned seq, cudaStream_t s);
+bool allreduce_peer_post(float* x, int n, const PeerAr& a, int mi, unsigned seq, cudaStream_t s,
+                         const HcPost& hp, unsigned modes, bool& fused);
 /// load the transports' kernels on the current device before any of them spins (CUDA lazy loading; HIP: no-op)
 void peer_ar_preload();
 enum class PeerTransport { host, ar2, peer };

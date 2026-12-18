@@ -119,7 +119,7 @@ inline constexpr std::string_view kKnownEnvNames[] = {
     "DS4_FLOW_PUMP_WAIT", "DS4_FLOW_STATS",
     "DS4_FLOW_TP", "DS4_FLY_MIN_P",
     "DS4_FLY_STATS", "DS4_FLY_TOPK",
-    "DS4_FLY_WINDOW", "DS4_FUSE_COMBINE_POST",
+    "DS4_FLY_WINDOW", "DS4_FUSE_AR_POST",
     "DS4_GATE_GEMM",
     "DS4_GRAPHS", "DS4_GRAPHS_DEBUG",
     "DS4_GRAPHS_FUSE", "DS4_GRAPHS_MAX_WIN",
