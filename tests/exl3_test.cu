@@ -3415,6 +3415,172 @@ void bench_win_experts() {
                 cudaFree(p);
         cudaFree(d_all);
     }
+    if (const char* bmix = std::getenv("BENCH_WIN_MIX"); bmix != nullptr && std::atoi(bmix) != 0) {
+        const std::pair<int, int> pairs[] = {{4, 6}, {5, 6}};
+        const char* mspec = std::getenv("EXL3_MIX_SPEC");
+        std::printf("  bench win_experts MIX (EXL3_MIX_SPEC=%s):\n", mspec ? mspec : "default(1)");
+        for (const auto [ka, kb] : pairs) {
+            ex::ExpertLayout lay[2];
+            size_t stride[2] = {}, tr_bytes[2] = {};
+            for (int c = 0; c < 2; ++c) {
+                const int k2 = c == 0 ? ka : kb;
+                lay[c].cb = 2;
+                size_t at = 0;
+                for (int r = 0; r < 3; ++r) {
+                    const int kk = r < 2 ? E : F, nn = r < 2 ? F : E;
+                    lay[c].k2[r] = k2;
+                    lay[c].trellis[r] = at;
+                    tr_bytes[c] += ex::trellis_bytes_k2(kk, nn, k2);
+                    at += (ex::trellis_bytes_k2(kk, nn, k2) + 255) / 256 * 256;
+                    lay[c].suh[r] = at;
+                    at += (2 * (size_t) kk + 255) / 256 * 256;
+                    lay[c].svh[r] = at;
+                    at += (2 * (size_t) nn + 255) / 256 * 256;
+                }
+                stride[c] = (at + 255) / 256 * 256;
+            }
+            const int n0 = NE / 2, n1 = NE - n0;
+            const size_t bytes0 = (size_t) n0 * stride[0], bytes1 = (size_t) n1 * stride[1];
+            std::vector<uint8_t> h0(bytes0, 0), h1(bytes1, 0);
+            for (int e = 0; e < NE; ++e) {
+                const int c = e < n0 ? 0 : 1;
+                const int k2 = c == 0 ? ka : kb;
+                uint8_t* b = (c == 0 ? h0.data() + (size_t) e * stride[0] : h1.data() + (size_t) (e - n0) * stride[1]);
+                for (int r = 0; r < 3; ++r) {
+                    const HostMat hm = make_mat(r < 2 ? E : F, r < 2 ? F : E, k2, 2);
+                    std::memcpy(b + lay[c].trellis[r], hm.tr.data(), hm.tr.size() * 4);
+                    std::memcpy(b + lay[c].suh[r], hm.suh.data(), hm.suh.size() * 2);
+                    std::memcpy(b + lay[c].svh[r], hm.svh.data(), hm.svh.size() * 2);
+                }
+            }
+            uint8_t* d_all = nullptr;
+            CK(cudaMalloc(&d_all, bytes0 + bytes1));
+            CK(cudaMemcpy(d_all, h0.data(), bytes0, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_all + bytes0, h1.data(), bytes1, cudaMemcpyHostToDevice));
+            std::vector<double> acc[2];
+            for (int d = 0; d < 2; ++d) acc[d].assign((size_t) T * E, 0.0);
+            for (int e = 0; e < NE; ++e) {
+                struct Ent { int dist, idx, t; };
+                std::vector<Ent> ents;
+                for (int d = 0; d < 2; ++d)
+                    for (int idx = 0; idx < T * 8; ++idx)
+                        if (plan_e[d][(size_t) idx] == e) ents.push_back({d, idx, idx / 8});
+                if (ents.empty()) continue;
+                const int c = e < n0 ? 0 : 1;
+                const int k2 = c == 0 ? ka : kb;
+                const uint8_t* b = (c == 0 ? h0.data() + (size_t) e * stride[0] : h1.data() + (size_t) (e - n0) * stride[1]);
+                std::vector<float> wg((size_t) E * F), wu((size_t) E * F), wd((size_t) F * E);
+                cpu::exl3_inner_k2(reinterpret_cast<const uint32_t*>(b + lay[c].trellis[0]), F / 16, E, F, k2, 2, wg.data());
+                cpu::exl3_inner_k2(reinterpret_cast<const uint32_t*>(b + lay[c].trellis[1]), F / 16, E, F, k2, 2, wu.data());
+                cpu::exl3_inner_k2(reinterpret_cast<const uint32_t*>(b + lay[c].trellis[2]), E / 16, F, E, k2, 2, wd.data());
+                const int rows = (int) ents.size();
+                std::vector<float> xr((size_t) rows * E);
+                for (int i = 0; i < rows; ++i)
+                    std::memcpy(xr.data() + (size_t) i * E, xh.data() + (size_t) ents[(size_t) i].t * E, (size_t) E * sizeof(float));
+                std::vector<float> g, u, h, dn;
+                mv_rows_ref(wg.data(), reinterpret_cast<const uint16_t*>(b + lay[c].suh[0]),
+                            reinterpret_cast<const uint16_t*>(b + lay[c].svh[0]), E, F, xr, rows, g);
+                mv_rows_ref(wu.data(), reinterpret_cast<const uint16_t*>(b + lay[c].suh[1]),
+                            reinterpret_cast<const uint16_t*>(b + lay[c].svh[1]), E, F, xr, rows, u);
+                h.resize((size_t) rows * F);
+                for (size_t i = 0; i < h.size(); ++i) h[i] = swiglu_ref(g[i], u[i], limit);
+                mv_rows_ref(wd.data(), reinterpret_cast<const uint16_t*>(b + lay[c].suh[2]),
+                            reinterpret_cast<const uint16_t*>(b + lay[c].svh[2]), F, E, h, rows, dn);
+                for (int i = 0; i < rows; ++i) {
+                    const int d = ents[(size_t) i].dist, idx = ents[(size_t) i].idx, t = ents[(size_t) i].t;
+                    const double pw = (double) plan_w[d][(size_t) idx];
+                    for (int j = 0; j < E; ++j) acc[d][(size_t) t * E + j] += pw * (double) dn[(size_t) i * E + j];
+                }
+            }
+            std::vector<float> refs[2];
+            for (int d = 0; d < 2; ++d) {
+                refs[d].resize((size_t) T * E);
+                for (int t = 0; t < T; ++t)
+                    for (int j = 0; j < E; ++j)
+                        refs[d][(size_t) t * E + j] = (float) (acc[d][(size_t) t * E + j] +
+                                                                (double) shh[(size_t) t * E + j] +
+                                                                (flagh[(size_t) t] ? (double) cpuh[(size_t) t * E + j] : 0.0));
+            }
+            ex::MixedLayouts mx{};
+            mx.n = 2;
+            mx.lay[0] = lay[0];
+            mx.lo[0] = (unsigned long long) (uintptr_t) d_all;
+            mx.hi[0] = mx.lo[0] + bytes0;
+            mx.lay[1] = lay[1];
+            mx.lo[1] = mx.hi[0];
+            mx.hi[1] = mx.lo[1] + bytes1;
+            struct DevPlan { unsigned long long *plan, *gp; int *gs, *ge, *ng; int groups; double bytes; } dp[2]{};
+            for (int d = 0; d < 2; ++d) {
+                std::vector<unsigned long long> plan((size_t) T * 8, 0ull), gp;
+                std::vector<int> gstart = {0}, gent;
+                std::vector<std::vector<int>> members;
+                double tot_b = 0.0;
+                for (int e = 0; e < T * 8; ++e) {
+                    const int ex_id = plan_e[d][(size_t) e];
+                    if (ex_id < 0) continue;
+                    const int c = ex_id < n0 ? 0 : 1;
+                    plan[(size_t) e] = (unsigned long long) (uintptr_t) (c == 0 ? d_all + (size_t) ex_id * stride[0]
+                                                                                : d_all + bytes0 + (size_t) (ex_id - n0) * stride[1]);
+                    size_t g = 0;
+                    while (g < gp.size() && gp[g] != plan[(size_t) e]) ++g;
+                    if (g == gp.size()) {
+                        gp.push_back(plan[(size_t) e]);
+                        members.emplace_back();
+                        tot_b += (double) tr_bytes[c];
+                    }
+                    members[g].push_back(e);
+                }
+                for (auto& mm : members) {
+                    for (int e : mm) gent.push_back(e);
+                    gstart.push_back((int) gent.size());
+                }
+                const std::vector<int> ng = {(int) gp.size()};
+                dp[d].plan = dev_copy(plan);
+                dp[d].gp = dev_copy(gp);
+                dp[d].gs = dev_copy(gstart);
+                dp[d].ge = dev_copy(gent);
+                dp[d].ng = dev_copy(ng);
+                dp[d].groups = (int) gp.size();
+                dp[d].bytes = tot_b;
+            }
+            for (int d = 0; d < 2; ++d) {
+                ex::WinArgs w;
+                w.grp_ptr = dp[d].gp; w.grp_start = dp[d].gs; w.grp_ent = dp[d].ge; w.n_groups = dp[d].ng;
+                w.plan_ptr = dp[d].plan; w.plan_w = d_pw[d]; w.cpu_part = d_cpu; w.cpu_stride = (size_t) E;
+                w.cpu_flag = d_flag; w.x = d_x; w.x_stride = (size_t) E; w.h = d_h; w.part = d_part;
+                w.sh_out = d_sh; w.out = d_out; w.out_stride = (size_t) E;
+                w.lay = lay[0]; w.mix = mx; w.T = T; w.k = k; w.n_embd = E; w.n_ff = F; w.limit = limit;
+                w.max_groups = 0;
+                bool ok = ex::win_experts(w, 0);
+                CK(cudaDeviceSynchronize());
+                const std::vector<float> got = host_copy(d_out, (size_t) T * E);
+                double max_abs = 0.0, rel_l2 = 0.0, rms = 0.0;
+                bool finite = true;
+                bench_err_metrics(got, refs[d], max_abs, rel_l2, rms, finite);
+                ok = ok && finite && rel_l2 <= 3e-3 && max_abs <= 8.0 * 3e-3 * rms + 1e-6;
+                for (int i = 0; i < 3; ++i)
+                    if (!ex::win_experts(w, 0)) ok = false;
+                CK(cudaEventRecord(ev0, 0));
+                for (int i = 0; i < iters; ++i)
+                    if (!ex::win_experts(w, 0)) ok = false;
+                CK(cudaEventRecord(ev1, 0));
+                CK(cudaEventSynchronize(ev1));
+                float ms = 0.0f;
+                CK(cudaEventElapsedTime(&ms, ev0, ev1));
+                ms /= (float) iters;
+                if (!ok) ++g_fail;
+                const double sec = std::max((double) ms, 1e-6) * 1e-3;
+                const double mb = dp[d].bytes / 1e6, gbs = dp[d].bytes / sec / 1e9;
+                std::string kn = kname(ka) + "/" + kname(kb);
+                std::printf("  %-8s %7s %6d %11.4g %10.2e %10.5f %8.1f %7.1f  %s\n", dist_name[d], kn.c_str(),
+                            dp[d].groups, max_abs, rel_l2, ms, mb, gbs, ok ? "ok" : "FAIL");
+            }
+            for (int d = 0; d < 2; ++d)
+                for (void* p : {(void*) dp[d].plan, (void*) dp[d].gp, (void*) dp[d].gs, (void*) dp[d].ge, (void*) dp[d].ng})
+                    cudaFree(p);
+            cudaFree(d_all);
+        }
+    }
     for (void* p : {(void*) d_x, (void*) d_cpu, (void*) d_sh, (void*) d_flag, (void*) d_pw[0], (void*) d_pw[1],
                     (void*) d_h, (void*) d_part, (void*) d_out})
         cudaFree(p);
