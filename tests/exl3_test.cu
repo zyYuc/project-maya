@@ -10,6 +10,8 @@
 //   exl3_test --expect <dir>      a model's matrices against exllamav3's decode of them (the tool's --model files)
 //   exl3_test --dump-legacy <f>   fixed-seed cases at v1.1.8's kernels' geometry, every output float to <f> (binary)
 //                                 and its hash: MAYA_GLM_EXL3_DECODE=legacy and =legacy-f32 must write the same bytes
+//   exl3_test --bench-gemm-rows   gemm_rows 在 DeepSeek-V4.1-Flash 密集投影尺寸上的精度门禁与耗时/吞吐微基准
+//                                 （详见 bench_gemm_rows 上方注释）
 #include "maya/kernels/cpu/exl3_cpu.hpp"
 #include "maya/kernels/cpu/exl3_ref.hpp"
 #include "maya/kernels/exl3.hpp"
@@ -2618,7 +2620,195 @@ void bench_set() {
     }
 }
 
+// --bench-gemm-rows 的批量 CPU 参考：与 cpu::exl3_mv 同一算术（x * suh -> 128 点 Hadamard -> 舍入到 FP16 -> 乘 W'
+// -> 128 点 Hadamard -> 乘 svh），只是把 rows 行合成一个缓存友好的 GEMM（float 累加；与 exl3_mv 的 double 累加相比
+// 相对误差约 1e-6，远小于 3e-3 的门限）。w：k x n 行主序的 W'（cpu::exl3_inner_k2 的输出）；xr：rows x k 的输入行
+// （已按 FP16 取值）；out：rows x n 行主序。
+void gemm_rows_ref(const std::vector<float>& w, const uint16_t* suh, const uint16_t* svh, int k, int n,
+                   const std::vector<float>& xr, int rows, std::vector<float>& out) {
+    std::vector<float> a((size_t) rows * k);
+    for (int r = 0; r < rows; ++r) {
+        float* row = a.data() + (size_t) r * k;
+        const float* src = xr.data() + (size_t) r * k;
+        for (int i = 0; i < k; ++i) row[i] = src[i] * f32_from_f16(suh[i]);
+        cpu::exl3_had128(row, (size_t) k);
+        for (int i = 0; i < k; ++i) row[i] = f32_from_f16(f16_from_f32(row[i]));
+    }
+    out.assign((size_t) rows * n, 0.0f);
+    constexpr int CB = 512;   // 列分块：out 的一块留在 L2，W' 的每一行只从内存流式读一次
+    for (int c0 = 0; c0 < n; c0 += CB) {
+        const int nc = std::min(CB, n - c0);
+        for (int r = 0; r < k; ++r) {
+            const float* wr = w.data() + (size_t) r * n + c0;
+            for (int row = 0; row < rows; ++row) {
+                const float av = a[(size_t) row * k + r];
+                float* cr = out.data() + (size_t) row * n + c0;
+                for (int c = 0; c < nc; ++c) cr[c] += av * wr[c];
+            }
+        }
+    }
+    for (int row = 0; row < rows; ++row) {
+        float* y = out.data() + (size_t) row * n;
+        cpu::exl3_had128(y, (size_t) n);
+        for (int c = 0; c < n; ++c) y[c] *= f32_from_f16(svh[c]);
+    }
+}
+
+// --bench-gemm-rows：exl3::gemm_rows（提示路径的 EXL3 矩阵乘：Y[r] = beta Y[r] + H(H(X[r] * suh) W') * svh，X 为
+// FP16 行）在 DeepSeek-V4.1-Flash 密集投影尺寸上的精度门禁 + 性能微基准：
+//   尺寸  K x N：7168x2048 / 7168x4096 / 7168x7168（题设三种），另加共享专家 gate/up 的 5120x2304 与注意力 wq_b 的
+//         1280x32768（均满足 K % 256 == 0、N % 128 == 0 与 supported(m) 约束）；
+//   量化  k2 = 5（2.5 bpw，线上主力）与 k2 = 4（2.0 bpw），cb = 2（mul1：线上码本；k2 = 5 的半整数位率只有 mul1 合法）；
+//   行数  rows = 1, 8, 16, 32, 64（含 windows of 16 的 16）与非对齐尾块 13、24；beta = 0 与 1（校验已有 y 累加不被覆盖）。
+// 每个 (k2, K, N, rows, beta) case 打印一行：
+//   精度门禁  max_abs_diff / rel_l2_err 对 CPU 参考（gemm_rows_ref），阈值同 test_gemm_rows：rel_l2 <= 3e-3 且
+//             max_abs <= 8 * 3e-3 * rms + 1e-6；不达标打印 FAIL 并以非零退出码结束；
+//   性能微测  先 3 轮 warmup，再用 cudaEventRecord 连续测 BENCH_GEMM_ITERS（默认 20）轮求平均：ms/call、
+//             有效算力 TFLOPS = 2 * rows * K * N / s、等效权重带宽 GB/s = trellis 字节数 / s。
+// 环境变量：BENCH_GEMM_ITERS（20）、BENCH_GEMM_K2（默认依次 5、4）、BENCH_GEMM_CB（2）、BENCH_GEMM_ROWS
+// （1,8,16,32,64,13,24）、BENCH_GEMM_ONLY（KxN 列表，逗号分隔，如 7168x2048）。内核分派自身的开关
+// （HIP：EXL3_WMMA / EXL3_WMMA_GEMM；CUDA：MAYA_EXL3_WMMA）按当前设置打印在表头，切换后重跑同一批 case 即得加速比。
+void bench_gemm_rows() {
+    auto env_int = [](const char* n, int d) {
+        const char* v = std::getenv(n);
+        return v != nullptr && *v ? std::atoi(v) : d;
+    };
+    struct Shape {
+        int k, n;
+    };
+    const Shape shapes[] = {{7168, 2048}, {7168, 4096}, {7168, 7168}, {5120, 2304}, {1280, 32768}};
+    const int cb = env_int("BENCH_GEMM_CB", 2), iters = std::max(1, env_int("BENCH_GEMM_ITERS", 20));
+    std::vector<int> k2s = {5, 4};
+    if (const int k2_env = env_int("BENCH_GEMM_K2", 0); k2_env > 0) k2s = {k2_env};
+    std::vector<int> rows_list = {1, 8, 16, 32, 64, 13, 24};
+    if (const char* v = std::getenv("BENCH_GEMM_ROWS"); v != nullptr && *v) {
+        rows_list.clear();
+        for (const char* p = v; *p;) {
+            const int r = std::atoi(p);
+            if (r > 0) rows_list.push_back(std::min(r, 256));
+            while (*p && *p != ',') ++p;
+            if (*p == ',') ++p;
+        }
+    }
+    std::vector<std::string> only;
+    if (const char* v = std::getenv("BENCH_GEMM_ONLY"); v != nullptr && *v) {
+        std::stringstream ss(v);
+        std::string tok;
+        while (std::getline(ss, tok, ','))
+            if (!tok.empty()) only.push_back(tok);
+    }
+    cudaDeviceProp prop{};
+    int dev = 0;
+    CK(cudaGetDevice(&dev));
+    CK(cudaGetDeviceProperties(&prop, dev));
+    const char* wg = std::getenv("EXL3_WMMA_GEMM");
+    const char* ww = std::getenv("EXL3_WMMA");
+    const char* wc = std::getenv("MAYA_EXL3_WMMA");
+    std::printf("  bench gemm_rows: %s, cb %d (mul1), iters %d, tol 3.0e-03, mma_supported %d, prompt_wmma %d, "
+                "EXL3_WMMA_GEMM=%s EXL3_WMMA=%s MAYA_EXL3_WMMA=%s\n",
+                prop.name, cb, iters, (int) ex::mma_supported(), (int) ex::prompt_wmma(), wg ? wg : "unset",
+                ww ? ww : "unset", wc ? wc : "unset");
+    std::printf("  %5s %5s %4s %4s %4s %11s %10s %10s %8s %7s  %s\n", "K", "N", "K2", "rows", "beta", "max_abs",
+                "rel_l2", "ms/call", "TFLOPS", "GB/s", "gate");
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    CK(cudaEventCreate(&ev0));
+    CK(cudaEventCreate(&ev1));
+    for (const int k2 : k2s) {
+        if (!ex::k2_supported(k2, cb)) {
+            std::printf("  (K2 %d 配 cb %d 不是合法的 EXL3 位率，跳过)\n", k2, cb);
+            continue;
+        }
+        for (const Shape& s : shapes) {
+            const std::string label = std::to_string(s.k) + "x" + std::to_string(s.n);
+            if (!only.empty() && std::find(only.begin(), only.end(), label) == only.end()) continue;
+            int max_rows = 0;
+            for (int r : rows_list) max_rows = std::max(max_rows, r);
+            if (max_rows <= 0) continue;
+            const HostMat h = make_mat(s.k, s.n, k2, cb);
+            uint32_t* d_tr = dev_copy(h.tr);
+            uint16_t* d_suh = dev_copy(h.suh);
+            uint16_t* d_svh = dev_copy(h.svh);
+            ex::Mat m;
+            m.trellis = d_tr;
+            m.suh = d_suh;
+            m.svh = d_svh;
+            m.k = s.k;
+            m.n = s.n;
+            m.k2 = k2;
+            m.cb = cb;
+            std::vector<float> w((size_t) s.k * s.n);
+            cpu::exl3_inner_k2(h.tr.data(), s.n / 16, s.k, s.n, k2, cb, w.data());
+            std::normal_distribution<float> nd(0.0f, 2.0f);
+            std::vector<uint16_t> x16((size_t) max_rows * s.k);
+            std::vector<float> xr(x16.size());
+            for (size_t i = 0; i < x16.size(); ++i) {
+                x16[i] = f16_from_f32(nd(g_rng));
+                xr[i] = f32_from_f16(x16[i]);
+            }
+            std::vector<float> ref;
+            gemm_rows_ref(w, h.suh.data(), h.svh.data(), s.k, s.n, xr, max_rows, ref);
+            const std::vector<float> y0 = rand_x(max_rows * s.n);
+            uint16_t* d_x = dev_copy(x16);
+            float* d_y = nullptr;
+            CK(cudaMalloc(&d_y, (size_t) max_rows * s.n * sizeof(float)));
+            const double wbytes = (double) ex::trellis_bytes_k2(s.k, s.n, k2);
+            for (const int rows : rows_list) {
+                if (rows > max_rows) continue;
+                const size_t ne = (size_t) rows * s.n;
+                for (int beta = 0; beta < 2; ++beta) {
+                    CK(cudaMemcpy(d_y, y0.data(), ne * sizeof(float), cudaMemcpyHostToDevice));
+                    ex::gemm_rows(m, d_x, s.k, rows, d_y, s.n, (float) beta, 0);
+                    CK(cudaDeviceSynchronize());
+                    const std::vector<float> got = host_copy(d_y, ne);
+                    std::vector<float> want(ne);
+                    for (size_t i = 0; i < ne; ++i) want[i] = ref[i] + (beta ? y0[i] : 0.0f);
+                    double se = 0.0, sr = 0.0, worst = 0.0;
+                    bool finite = true;
+                    for (size_t i = 0; i < ne; ++i) {
+                        if (!std::isfinite(got[i])) finite = false;
+                        const double d = (double) got[i] - want[i];
+                        se += d * d;
+                        sr += (double) want[i] * want[i];
+                        worst = std::max(worst, std::fabs(d));
+                    }
+                    const double rms = std::sqrt(sr / (double) ne);
+                    const double rel = std::sqrt(se / std::max(sr, 1e-30));
+                    const bool ok = finite && rel <= 3e-3 && worst <= 8.0 * 3e-3 * rms + 1e-6;
+                    if (!ok) ++g_fail;
+                    CK(cudaMemcpy(d_y, y0.data(), ne * sizeof(float), cudaMemcpyHostToDevice));
+                    for (int i = 0; i < 3; ++i) ex::gemm_rows(m, d_x, s.k, rows, d_y, s.n, (float) beta, 0);
+                    CK(cudaEventRecord(ev0, 0));
+                    for (int i = 0; i < iters; ++i) ex::gemm_rows(m, d_x, s.k, rows, d_y, s.n, (float) beta, 0);
+                    CK(cudaEventRecord(ev1, 0));
+                    CK(cudaEventSynchronize(ev1));
+                    float ms = 0.0f;
+                    CK(cudaEventElapsedTime(&ms, ev0, ev1));
+                    ms /= (float) iters;
+                    const double sec = std::max((double) ms, 1e-6) * 1e-3;
+                    const double tflops = 2.0 * rows * s.k * s.n / sec / 1e12;
+                    const double gbs = wbytes / sec / 1e9;
+                    std::printf("  %5d %5d %4s %4d %4d %11.4g %10.2e %10.5f %8.3f %7.1f  %s\n", s.k, s.n,
+                                kname(k2).c_str(), rows, beta, worst, rel, ms, tflops, gbs, ok ? "ok" : "FAIL");
+                }
+            }
+            cudaFree(d_tr);
+            cudaFree(d_suh);
+            cudaFree(d_svh);
+            cudaFree(d_x);
+            cudaFree(d_y);
+        }
+    }
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    std::printf("  bench gemm_rows: %s (%d failures, %d launch errors)\n", g_fail ? "FAIL" : "ok", g_fail,
+                ex::launch_errors());
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--bench-gemm-rows") {
+        bench_gemm_rows();
+        return g_fail != 0 || ex::launch_errors() != 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "--bench-set") {
         bench_set();
         return g_fail != 0 || ex::launch_errors() != 0;
