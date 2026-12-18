@@ -1912,6 +1912,26 @@ against the host's sums on two GPUs and times them.
 | `DS4_PEER_AR_PROBE_MS` | 3000 | `MAYA_DS4_HIP_PEER_AR=auto`: each pair's startup measurement budget in ms, from after its setup; a probe that does not finish in time keeps the host transport |
 | `MAYA_DS4_HIP_PEER_AR_DECODE` | off (0) | a tensor-parallel pair's **decode-window** all-reduces straight between the two GPUs' VRAM (HIP, and NVIDIA built with `DS4_CUDA_PEER_AR`), exact - the same two-GPU sums as the host transport and `MAYA_DS4_AR2_DECODE=1`. `1`: windows of two rows or more (a verify round's); `2`: a single token's window too. Its pool is two slots of 16 rows a GPU (640 KiB for DeepSeek-V4.1-Flash), set up after the experts; a pair without peer access or without that room keeps its transport, and the start-up line says which pairs have it. A timed-out partner is looked for at each verify, before a token of the window is read. With `MAYA_DS4_PEER_VMM=1` (CUDA) the pool is granted to the partner per allocation, as the prompt pool's, instead of through context-wide peer access - which fails on GPUs that hold more than their BAR1 (2x RTX 4090 D 48 GB: one-row windows 9.1 against 18.7 us, four rows 16.1 against 50.1, `tests/ds4_ar_decode_latency.cu`; a one-row decode step 3% shorter). With `MAYA_DS4_AR_POST=1` a window the pool takes keeps the HC post in its own launch (the fused form is AR2's kernel); `MAYA_DS4_MOE_LATE_PART` and `MAYA_DS4_LATE_POST` act on the summed rows, whatever the transport |
 
+## DeepSeek：TP2 求和与 HC 后置写回融合
+
+`DS4_FUSE_AR_POST`（也接受 `MAYA_DS4_FUSE_AR_POST`，后者优先）默认关闭；只有精确设置为 `1` 才尝试融合，`0` 或未设置保留原路径。
+它把双卡张量并行（TP2，两张显卡分别算一部分后相加）的求和结果直接送进 HC 后置写回，覆盖 `layer()` 的注意力端和异步路由 FFN 端，不依赖专家权重的量化格式。
+
+以下为**源码推导，非硬件实测**。每次融合保留原通信、求和顺序、线程块数量和已有屏障，不增加共享内存、块内同步或跨卡握手；复用已有 `hc_post4` 的逐步舍入。加载时逐设备比较原求和核与融合核的占用率（occupancy，每个计算单元同时容纳多少线程块），只放行驻留块数不下降的版本；查询失败或占用率下降则回退。查询同时在通信开始前加载相关内核，避免首次加载碰上另一张卡的等待。启动日志打印前后驻留块数和许可位：`host=1`、`ar2=2`、`ar2_f16=4`、`peer=8`；许可位可相加，`modes=0` 表示全部回退。
+
+| 融合位置 | 相对原路径每层少发射几次 | 省下哪部分临时显存读写 | 哪些情况继续走原路径 |
+| --- | --- | --- | --- |
+| 注意力求和 → `hc_post` | 1；若已有 `DS4_AR_POST=1` 的 AR2 融合，则额外减少 0 次 | 不再将求和结果写回 `d.ao`，并省掉后者的读取，保守计 `8 × T × D` 字节 | 非 TP2、辅助流、消融、形状不符或无相应设备许可 |
+| FFN 求和 → `hc_post` | 1 | 不再将求和结果写回 `d.moe_out`，并省掉后者的读取，保守计 `8 × T × D` 字节 | 同上；另外 CPU 结果晚到时保留现有 `LATE_POST` 路径 |
+
+形状条件为 `HC=4`、`1 ≤ T ≤ 16`、`4 ≤ D ≤ 8192` 且 `D` 是 4 的倍数；输入、残差、输出按 16 字节对齐且三者不重叠。通信仍由现有配置选择 host、AR2 或 peer，融合失败不会单方面切换另一种传输，每次只消耗一次原通信序号。新融合不可用时，注意力端仍保留已启用的旧 `DS4_AR_POST`。原有 `HC_MSN`、`FIN_FOLD`、`KV_ONE` 的调用不变。
+
+两个位置都适用时，每个 GPU 每轮最多减少 `2 × 层数` 次发射；40 层为 80 次。若 FFN 使用晚到结果路径，则新融合最多减少 40 次。以 `D=5120`、40 层、两个位置都适用为例，每个 GPU 每轮至少省掉 `3,276,800 × T` 字节临时张量访问。这是源码访问量估计，不代表实际显存带宽或延迟收益；驻留块数不下降也不能替代耗时对比。
+
+QA 应先在总控安排的编译阶段检查 HIP 及 CUDA 符号，再按需要运行已有目标 `ds4_peer_allreduce_test`。新增用例覆盖四种传输的逐位对比、窗口边界、错误对齐、单侧禁用、序号回绕、输出哨兵和超时排空，并打印实际融合次数；目标传输的次数必须大于 0，才算覆盖了融合。该目标仍包含原有的大规模测试，不能当作轻量测速。
+
+生产对比使用相同的既有 QA 命令，保留 `--no-expert-cache`、模型、提示词、传输及其余开关，仅切换 `DS4_FUSE_AR_POST=0/1`，清除相冲突的 `MAYA_DS4_FUSE_AR_POST` 别名；先核对启动许可和 256/256 结果，再按关闭、开启、开启、关闭的顺序对比延迟。GPU 编译、实际许可、结果一致性和性能均须另行实机验证。
+
 ## DeepSeek: helper memory in the Monitor
 
 With `MAYA_DS4_HELPER`, the Monitor shows the helper's allocated expert pool as **Helper experts**, separately

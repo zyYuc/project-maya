@@ -4395,10 +4395,13 @@ __global__ void ar_from16_kernel(float4* x, const uint2* __restrict__ h, int n4,
         if (q < q0 || q >= q1) x[q] = from_h4(h[q]);
 }
 
+__device__ __forceinline__ void hc_post4(const float4 v, int t, int e0, const HcPost& hp);
+
 // x[i] = the members' partials summed in member order (this member's from x, the others' from their host rows)
+template <bool kPost = false>
 __global__ void __launch_bounds__(kThreads) ar_sum_kernel(float* x, int n4, const float* peers, size_t stride,
                                                          const unsigned* flags, int nm, int mi, int slot, int slots,
-                                                         unsigned seq) {
+                                                         unsigned seq, HcPost hp) {
     pdl_wait();   // (no pdl_trigger: it waits for the other members mid-kernel - wait_seq_kernel's rule)
     if (threadIdx.x == 0)
         for (int m = 0; m < nm; ++m)
@@ -4417,13 +4420,18 @@ __global__ void __launch_bounds__(kThreads) ar_sum_kernel(float* x, int n4, cons
                 v.w = __fadd_rn(v.w, p.w);
             }
         }
-        ((float4*) x)[q] = v;
+        if (kPost) {
+            const int row = (4 * q) / hp.dim;
+            hc_post4(v, row, 4 * q - row * hp.dim, hp);
+        } else
+            ((float4*) x)[q] = v;
     }
 }
 
 
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
-__global__ void __launch_bounds__(kThreads) ar_peer_kernel(float* x, int n4, PeerAr a, int mi, unsigned seq) {
+template <bool kPost = false>
+__global__ void __launch_bounds__(kThreads) ar_peer_kernel(float* x, int n4, PeerAr a, int mi, unsigned seq, HcPost hp) {
     __shared__ int ready;
     if (threadIdx.x == 0) ready = (*reinterpret_cast<volatile unsigned*>(a.error) & 1u) == 0;
     __syncthreads();
@@ -4470,8 +4478,13 @@ __global__ void __launch_bounds__(kThreads) ar_peer_kernel(float* x, int n4, Pee
         const float4 remote = ld_fresh(received + q);
         const float4 left = mi == 0 ? local : remote;
         const float4 right = mi == 0 ? remote : local;
-        reinterpret_cast<float4*>(x)[q] = make_float4(__fadd_rn(left.x, right.x), __fadd_rn(left.y, right.y),
-                                                    __fadd_rn(left.z, right.z), __fadd_rn(left.w, right.w));
+        const float4 sum = make_float4(__fadd_rn(left.x, right.x), __fadd_rn(left.y, right.y),
+                                       __fadd_rn(left.z, right.z), __fadd_rn(left.w, right.w));
+        if (kPost) {
+            const int row = (4 * q) / hp.dim;
+            hc_post4(sum, row, 4 * q - row * hp.dim, hp);
+        } else
+            reinterpret_cast<float4*>(x)[q] = sum;
     }
 }
 #endif
@@ -4526,7 +4539,7 @@ __device__ __forceinline__ void hc_post4(const float4 v, int t, int e0, const Hc
             oo[(size_t) kk * hp.dim + u] = acc;
         }
 }
-template <bool F16, bool kPost = false>
+template <bool F16, bool kPost = false, bool kStore = true>
 __global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float* rows, size_t stride, unsigned* pflags,
                                                       int mi, int slot, int slots, unsigned seq,
                                                       HcPost hp = HcPost()) {
@@ -4560,7 +4573,7 @@ __global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float* 
                 const float4 p = mi == 0 ? a : b, r = mi == 0 ? b : a;
                 const float4 v = make_float4(__fadd_rn(p.x, r.x), __fadd_rn(p.y, r.y), __fadd_rn(p.z, r.z),
                                              __fadd_rn(p.w, r.w));
-                x4[q] = v;
+                if (kStore) x4[q] = v;
                 if (kPost) {   // (DS4_AR_POST) hc_post_kernel's expression on each of the four sums (dim % 4 == 0)
                     const int t = (4 * q) / hp.dim;
                     hc_post4(v, t, 4 * q - t * hp.dim, hp);
@@ -6514,6 +6527,82 @@ void set_flag(unsigned* flag, unsigned v, cudaStream_t s) {
 void tab_set(const unsigned long long* pairs, int n, cudaStream_t s) {
     if (n > 0) pdl_launch(tab_set_kernel, cdiv(n, 128), 128, 0, s, pairs, n);
 }
+unsigned hc_post_reduce_modes() {
+    int post_blocks = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&post_blocks, hc_post_kernel, kThreads, 0) != cudaSuccess ||
+        post_blocks < 1) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    auto eligible = [](const char* name, auto base, auto fused) {
+        int before = 0, after = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&before, base, kThreads, 0) != cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&after, fused, kThreads, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        std::fprintf(stderr, "ds4: 后置融合 %s：每计算单元驻留块数 %d -> %d\n", name, before, after);
+        return before > 0 && after >= before;
+    };
+    unsigned modes = 0;
+    if (eligible("host", ar_sum_kernel<false>, ar_sum_kernel<true>)) modes |= kHcPostHost;
+    if (eligible("ar2", ar2_kernel<false>, ar2_kernel<false, true, false>)) modes |= kHcPostAr2;
+    if (eligible("ar2_f16", ar2_kernel<true>, ar2_kernel<true, true, false>)) modes |= kHcPostAr2F16;
+#if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
+    if (eligible("peer", ar_peer_kernel<false>, ar_peer_kernel<true>)) modes |= kHcPostPeer;
+#endif
+    return modes;
+}
+
+static bool hc_post_reduce_shape(const float* x, int n, const HcPost& hp) {
+    if (x == nullptr || hp.res == nullptr || hp.post == nullptr || hp.comb == nullptr || hp.out == nullptr ||
+        hp.hc != 4 || hp.dim < 4 || hp.dim > kMaxDim || hp.dim % 4 || n < hp.dim || n % hp.dim ||
+        n / hp.dim > kWin)
+        return false;
+    const uintptr_t input = reinterpret_cast<uintptr_t>(x), residual = reinterpret_cast<uintptr_t>(hp.res),
+                    output = reinterpret_cast<uintptr_t>(hp.out);
+    if ((input | residual | output) & 15u) return false;
+    const size_t bytes = size_t(n) * sizeof(float), hc_bytes = bytes * hp.hc;
+    return (output + hc_bytes <= residual || residual + hc_bytes <= output) &&
+           (output + hc_bytes <= input || input + bytes <= output) &&
+           (residual + hc_bytes <= input || input + bytes <= residual);
+}
+
+bool allreduce_hc_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
+                       const HcPost& hp, unsigned modes, bool keep_post) {
+    graphs::Dyn dyn;
+    if (a.nm == 2 && mi >= 0 && mi < 2 && a.slots > 0 && a.data != nullptr && a.stride >= size_t(n) &&
+        a.stride % 4 == 0 && !(reinterpret_cast<uintptr_t>(a.data) & 15u) && hc_post_reduce_shape(x, n, hp)) {
+        const int slot = int(seq % unsigned(a.slots));
+        const int blocks = std::max(1, std::min(kAr2Blocks, cdiv(n / 4, kThreads)));
+        if (a.ar2 > 0 && a.pflags != nullptr) {
+            if (a.ar2 == 2 && (modes & kHcPostAr2F16)) {
+                raw_launch(ar2_kernel<true, true, false>, blocks, kThreads, 0, s, x, n / 4, a.data, a.stride,
+                           a.pflags, mi, slot, a.slots, seq, hp);
+                return true;
+            }
+            if (a.ar2 != 2 && (modes & kHcPostAr2)) {
+                raw_launch(ar2_kernel<false, true, false>, blocks, kThreads, 0, s, x, n / 4, a.data, a.stride,
+                           a.pflags, mi, slot, a.slots, seq, hp);
+                return true;
+            }
+        } else if ((modes & kHcPostHost) && a.flags != nullptr) {
+            Xfer xp;
+            xp.n = 1;
+            xp.src[0] = x;
+            xp.dst[0] = a.data + (size_t(mi) * a.slots + slot) * a.stride;
+            xp.bytes[0] = size_t(n) * sizeof(float);
+            xfer_put(xp, a.flags + (size_t(mi) * a.slots + slot) * 32, seq, cnt, s);
+            pdl_launch(ar_sum_kernel<true>, blocks, kThreads, 0, s, x, n / 4, a.data, a.stride, a.flags,
+                       a.nm, mi, slot, a.slots, seq, hp);
+            return true;
+        }
+    }
+    if (keep_post) return allreduce_post(x, n, a, mi, seq, cnt, s, hp);
+    allreduce(x, n, a, mi, seq, cnt, s);
+    return false;
+}
+
 bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
                     const HcPost& hp) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the collective's sequence and its slot)
@@ -6568,7 +6657,8 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
     xfer_put(xp, a.flags + ((size_t) mi * a.slots + slot) * 32, seq, cnt, s);
     const int n4 = n / 4;
     const int blocks = std::max(1, std::min(64, cdiv(n4, kThreads)));
-    pdl_launch(ar_sum_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.flags, a.nm, mi, slot, a.slots, seq);
+    pdl_launch(ar_sum_kernel<false>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.flags, a.nm, mi, slot, a.slots,
+               seq, HcPost());
 }
 
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
@@ -6577,7 +6667,20 @@ bool allreduce_peer(float* x, int n, const PeerAr& a, int mi, unsigned seq, cuda
         (reinterpret_cast<uintptr_t>(a.recv) & 15u) || (reinterpret_cast<uintptr_t>(a.peer_recv) & 15u) || !a.flags ||
         !a.peer_flags || !a.error || !a.timeout_ticks || a.stride < size_t(n) || a.stride % 4) return false;
     const int blocks = std::max(1, std::min(kPeerArBlocks, cdiv(n / 4, kThreads)));
-    ar_peer_kernel<<<blocks, kThreads, 0, s>>>(x, n / 4, a, mi, seq);
+    ar_peer_kernel<false><<<blocks, kThreads, 0, s>>>(x, n / 4, a, mi, seq, HcPost());
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+bool allreduce_peer_post(float* x, int n, const PeerAr& a, int mi, unsigned seq, cudaStream_t s,
+                         const HcPost& hp, unsigned modes, bool& fused) {
+    fused = false;
+    if (!(modes & kHcPostPeer) || !hc_post_reduce_shape(x, n, hp)) return allreduce_peer(x, n, a, mi, seq, s);
+    if (mi < 0 || mi > 1 || !a.recv || !a.peer_recv || (reinterpret_cast<uintptr_t>(a.recv) & 15u) ||
+        (reinterpret_cast<uintptr_t>(a.peer_recv) & 15u) || !a.flags || !a.peer_flags || !a.error ||
+        !a.timeout_ticks || a.stride < size_t(n) || a.stride % 4)
+        return false;
+    const int blocks = std::max(1, std::min(kPeerArBlocks, cdiv(n / 4, kThreads)));
+    fused = true;
+    ar_peer_kernel<true><<<blocks, kThreads, 0, s>>>(x, n / 4, a, mi, seq, hp);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 // CUDA loads a kernel on a device at its first launch there (lazy loading, the default since CUDA 12.2), and with
@@ -6587,8 +6690,8 @@ bool allreduce_peer(float* x, int n, const PeerAr& a, int mi, unsigned seq, cuda
 void peer_ar_preload() {
 #if !defined(MAYA_USE_HIP)
     cudaFuncAttributes fa{};
-    (void) cudaFuncGetAttributes(&fa, ar_peer_kernel);
-    (void) cudaFuncGetAttributes(&fa, ar_sum_kernel);
+    (void) cudaFuncGetAttributes(&fa, ar_peer_kernel<false>);
+    (void) cudaFuncGetAttributes(&fa, ar_sum_kernel<false>);
     (void) cudaFuncGetAttributes(&fa, xfer_put_kernel);
     (void) cudaFuncGetAttributes(&fa, xfer_get_kernel);
     (void) cudaFuncGetAttributes(&fa, ar2_kernel<true>);
