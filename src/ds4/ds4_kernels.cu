@@ -3521,17 +3521,17 @@ __global__ void __launch_bounds__(1024) argmax_share_kernel(const float* __restr
 }
 #if defined(MAYA_USE_HIP)
 // DS4_HIP_SPIN_SLEEP: RDNA3 s_sleep backoff (0=off, 1=light 1/2, 2=balanced 1/1->2->4, 3=eco 2/4)
-__device__ int g_hip_spin_sleep = 2;
+__device__ int g_hip_spin_sleep = 0;
 
 static inline void hip_spin_sleep_sync() {
     static const int mode = []() {
         const char* e = std::getenv("MAYA_DS4_HIP_SPIN_SLEEP");
         if (!e) e = std::getenv("DS4_HIP_SPIN_SLEEP");
-        if (!e || !*e) return 2;
+        if (!e || !*e) return 0;
         const int v = std::atoi(e);
         return v < 0 ? 0 : (v > 3 ? 3 : v);
     }();
-    if (mode == 2) return;
+    if (mode == 0) return;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
     static std::atomic<unsigned long long> synced{0ull};
@@ -6501,7 +6501,7 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         static const bool hip_attn_pre1 = []() {
             const char* e = std::getenv("MAYA_DS4_ATTN_PRE1");
             if (!e) e = std::getenv("DS4_ATTN_PRE1");
-            return e == nullptr || std::atoi(e) != 0;
+            return (e && *e && std::atoi(e) != 0) ? 1 : 0;
         }();
         if (T == 1 && hip_attn_pre1) {
             if (fin != nullptr && fin->pdst == nullptr && fin->q8 == nullptr && fin->vpp >= 1 && d <= kFinMax * kThreads) {
@@ -6569,7 +6569,7 @@ bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, con
     static const bool hip_attn_pre1_rows = []() {
         const char* e = std::getenv("MAYA_DS4_ATTN_PRE1");
         if (!e) e = std::getenv("DS4_ATTN_PRE1");
-        return e == nullptr || std::atoi(e) != 0;
+        return (e && *e && std::atoi(e) != 0) ? 1 : 0;
     }();
     if (one && hip_attn_pre1_rows)
         pdl_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
