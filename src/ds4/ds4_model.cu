@@ -1488,7 +1488,13 @@ struct Model::Impl {
     static bool helper_copy(int dev, void* dst, const void* src, size_t n) {
         return cudaSetDevice(dev) == cudaSuccess && cudaMemcpy(dst, src, n, cudaMemcpyDeviceToHost) == cudaSuccess;
     }
+    static bool helper_copy_host(int, void* dst, const void* src, size_t n) {
+        std::memcpy(dst, src, n);
+        return true;
+    }
     static bool helper_copy_fail(int, void*, const void*, size_t) { return false; }   // (DS4_FLOW_HELPER_FAIL=copy)
+    bool helper_host_pool = ds4_env("DS4_HELPER_HOST_POOL") != nullptr && std::atoi(ds4_env("DS4_HELPER_HOST_POOL")) != 0;
+    bool helper_pool_is_host = false;
     std::vector<int> draft_gpu;       // DS4_DRAFT_GPU: each block's selected device, across TP groups
     bool spec_win = false;            // the window being run is a draft's verification (layer() keeps backups)
     // DS4_ROUTE_PRIOR (MAYA_DS4_ROUTE_PRIOR; CHANGES THE ANSWERS, 0 = off): a decoded token's, a verify window's and the
@@ -7123,8 +7129,8 @@ struct Model::Impl {
     // (the helper's pool: never rewritten while it holds e - DS4_SETTLE_IDLE_MS's exchanges and DS4_SETTLE_POOL's
     // moves, only while idle).  nullptr: from the files, as before
     const uint8_t* x3_pool(const Layer& l, int e) const {
-        if (!flow_helper || !file_experts || l.lay.fmt == gg::kFmtMXFP4 || l.n_cls > 1 || !helper_owned(l, e) ||
-            helper_dead.load(std::memory_order_relaxed))
+        if (!flow_helper || !file_experts || l.lay.fmt == gg::kFmtMXFP4 || (l.n_cls > 1 && l.nm > 1) ||
+            !helper_owned(l, e) || helper_dead.load(std::memory_order_relaxed))
             return nullptr;
         return l.helper[(size_t) e];
     }
@@ -7132,10 +7138,15 @@ struct Model::Impl {
     // slot's layout: the blob, or member mi's part cut from it (blob_to_half) - one copy into the ring
     bool stage_streamed(const Layer& l, int mi, int e, uint8_t* si, const uint8_t* pool = nullptr) const {
         if (pool != nullptr) {   // (the readers' pool runs items on the device's own thread too: its device kept)
-            int cur = 0;
-            const bool got = cudaGetDevice(&cur) == cudaSuccess;
-            const bool copied = helper_copy(helper_id, si, pool, l.blob);
-            if (!got || cudaSetDevice(cur) != cudaSuccess || !copied) return false;
+            const size_t ebytes = l.n_cls > 1 ? l.cblob[l.cls[(size_t) e]] : l.blob;
+            if (helper_pool_is_host) {
+                std::memcpy(si, pool, ebytes);
+            } else {
+                int cur = 0;
+                const bool got = cudaGetDevice(&cur) == cudaSuccess;
+                const bool copied = helper_copy(helper_id, si, pool, ebytes);
+                if (!got || cudaSetDevice(cur) != cudaSuccess || !copied) return false;
+            }
             if (l.nm > 1) {
                 thread_local std::vector<uint8_t> half;
                 half.resize(unit(member(l, mi)));
@@ -7153,7 +7164,8 @@ struct Model::Impl {
     }
     // (DS4_FLOW_HELPER_CHECK) an EXL3 item staged out of the pool against its file region repacked the same way
     bool pool_same(const Layer& l, int mi, int e, const uint8_t* si) const {
-        std::vector<uint8_t> region(l.region_bytes[(size_t) e]), want(l.blob, 0);
+        const size_t ebytes = l.n_cls > 1 ? l.cblob[l.cls[(size_t) e]] : l.blob;
+        std::vector<uint8_t> region(l.region_bytes[(size_t) e]), want(ebytes, 0);
         const bool read = e < (int) l.esplit.size() && l.esplit[(size_t) e]   // (as the load read it for the pool)
                               ? read_split(l, e, region.data())
                               : pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e], region.size(), region.data());
@@ -7176,7 +7188,8 @@ struct Model::Impl {
         };
         bool ok = true;
         if (pooled) {   // (staged out of the helper's pool as the slot's layout)
-            ok = cp(dst, si, unit(member(l, mi)));
+            const size_t ebytes = l.n_cls > 1 ? l.cblob[l.cls[(size_t) e]] : unit(member(l, mi));
+            ok = cp(dst, si, ebytes);
             if (!ok) err = "streaming layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
             return ok;
         }
@@ -7756,7 +7769,7 @@ struct Model::Impl {
                         }
                         j.dcopy = flow_helper_fail == "copy" && flow_fail_armed.exchange(false)
                                       ? &Model::Impl::helper_copy_fail
-                                      : &Model::Impl::helper_copy;
+                                      : (helper_pool_is_host ? &Model::Impl::helper_copy_host : &Model::Impl::helper_copy);
                         sb += flow_region(r);
                         continue;
                     }
@@ -17579,8 +17592,25 @@ struct Model::Impl {
         cudaGetDevice(&cur);
         bool ok = cudaSetDevice(helper_id) == cudaSuccess;
         if (ok && helper_used > 0 && helper_pool == nullptr) {   // shared pool was reserved before placement
-            ok = !helper_fail("pool") && cudaMalloc((void**) &helper_pool, helper_used) == cudaSuccess;
-            if (ok) helper_allocs.push_back(helper_pool);
+            if (!helper_fail("pool") && helper_host_pool && helper_integrated) {
+                uint8_t* hp = nullptr;
+                void* dp = nullptr;
+                if (cudaHostAlloc((void**) &hp, helper_used, cudaHostAllocMapped) == cudaSuccess &&
+                    cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess && dp == (void*) hp) {
+                    helper_pool = hp;
+                    helper_pool_is_host = true;
+                    std::fprintf(stderr, "ds4: helper CUDA%d: allocated %.1f GB unified host-mapped pool (DS4_HELPER_HOST_POOL=1, lock-free memcpy)\n",
+                                 helper_id, helper_used / 1e9);
+                } else {
+                    if (hp != nullptr) cudaFreeHost(hp);
+                    cudaGetLastError();
+                    std::fprintf(stderr, "ds4: helper CUDA%d: DS4_HELPER_HOST_POOL=1 fallback to device cudaMalloc\n", helper_id);
+                }
+            }
+            if (helper_pool == nullptr) {
+                ok = !helper_fail("pool") && cudaMalloc((void**) &helper_pool, helper_used) == cudaSuccess;
+                if (ok) helper_allocs.push_back(helper_pool);
+            }
         }
         if (ok && hr_bytes > 0) {   // (the recent slots: after the profile's, each layer's hr_want blobs in a row)
             size_t off = helper_prof;
@@ -18795,6 +18825,11 @@ struct Model::Impl {
         for (HelperPrompt& hp : hp_by_dev) hp_free(hp);
         for (void* p : helper_allocs) cudaFree(p);
         helper_allocs.clear();
+        if (helper_pool_is_host && helper_pool != nullptr) {
+            cudaFreeHost(helper_pool);
+            helper_pool = nullptr;
+            helper_pool_is_host = false;
+        }
         cudaStreamDestroy(helper_st);
         helper_st = nullptr;
     }

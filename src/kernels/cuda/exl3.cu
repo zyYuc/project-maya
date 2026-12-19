@@ -1536,11 +1536,12 @@ __device__ __forceinline__ int mix_cls(const KMix& m, unsigned long long p) {
 union MixSmem {
     BlockSmem<2> k1;
     BlockSmem<4> k2;
+    BlockSmem<5> k25;
     BlockSmem<6> k3;
     BlockSmem<8> k4;
 };
 __device__ __forceinline__ float* mix_out(int k2, MixSmem& u) {
-    return k2 == 2 ? u.k1.out : k2 == 4 ? u.k2.out : k2 == 6 ? u.k3.out : u.k4.out;
+    return k2 == 2 ? u.k1.out : k2 == 4 ? u.k2.out : k2 == 5 ? u.k25.out : k2 == 6 ? u.k3.out : u.k4.out;
 }
 // (the token and the window kernels inline it each their own way: their bits agree because the HIP build fuses
 // multiply-adds only where the source writes them - CMakeLists.txt, -ffp-contract=on for this file)
@@ -1550,8 +1551,85 @@ __device__ __forceinline__ void mix_gemv(int k2, const uint32_t* tr, int ld, int
     switch (k2) {
     case 2: block_gemv<2, cb, Input, 1, kTok, NT>(tr, ld, tc0, k0, k1, x, suh, nc, u.k1); break;
     case 4: block_gemv<4, cb, Input, 1, kTok, NT>(tr, ld, tc0, k0, k1, x, suh, nc, u.k2); break;
+    case 5:
+        if constexpr (cb == 2) block_gemv<5, cb, Input, 1, kTok, NT>(tr, ld, tc0, k0, k1, x, suh, nc, u.k25);
+        break;
     case 6: block_gemv<6, cb, Input, 1, kTok, NT>(tr, ld, tc0, k0, k1, x, suh, nc, u.k3); break;
     default: block_gemv<8, cb, Input, 1, kTok, NT>(tr, ld, tc0, k0, k1, x, suh, nc, u.k4); break;
+    }
+}
+
+// Compile-time 2-class specialized mixed-precision window kernels (avoids 5-way block_gemv inlining & register bloat)
+template <int KA, int KB>
+union Mix2Smem {
+    BlockSmem<KA> a;
+    BlockSmem<KB> b;
+};
+template <int KA, int KB, int cb, bool NT = false>
+__global__ void EXL3_BOUNDS(2) win_gu_mix2_kernel(const KWin a, const KMix mx) {
+    __shared__ __align__(16) Mix2Smem<KA, KB> sm;
+    __shared__ int last;
+    const int grp = blockIdx.y, g = blockIdx.x, r = blockIdx.z;
+    if (grp >= *a.n_groups) return;
+    const unsigned long long ptr = a.grp_ptr[grp];
+    const int c = mix_cls(mx, ptr), k2 = mx.k2[c][r];
+    const uint8_t* blob = blob_at(ptr);
+    const int warp = threadIdx.x >> 5;
+    const int m0 = a.grp_start[grp], m1 = a.grp_start[grp + 1];
+    float* dst = r == 0 ? a.h : a.u;
+    const bool is_a = (k2 == KA);
+    for (int mm = m0; mm < m1; mm += kTok) {
+        const int nc = min(kTok, m1 - mm);
+        Xin x;
+        if (warp < nc) {
+            const int e = a.grp_ent[mm + warp];
+            x.f = a.x + (size_t) (a.x_row != nullptr ? a.x_row[e] : e >> a.x_shift) * a.x_stride;
+        }
+        if (is_a) {
+            block_gemv<KA, cb, Xin, 1, kTok, NT>((const uint32_t*) (blob + mx.tr[c][r]), a.n_ff / 16, g * 8, 0,
+                                                 a.n_embd, x, (const uint16_t*) (blob + mx.suh[c][r]), nc, sm.a);
+        } else {
+            block_gemv<KB, cb, Xin, 1, kTok, NT>((const uint32_t*) (blob + mx.tr[c][r]), a.n_ff / 16, g * 8, 0,
+                                                 a.n_embd, x, (const uint16_t*) (blob + mx.suh[c][r]), nc, sm.b);
+        }
+        if (warp < nc)
+            block_out((is_a ? sm.a.out : sm.b.out) + warp * kCols, (const uint16_t*) (blob + mx.svh[c][r]) + g * kCols,
+                      dst + (size_t) a.grp_ent[mm + warp] * a.n_ff + g * kCols);
+        __syncthreads();
+    }
+    if (!pair_last(a.cnt_gu + grp * (a.n_ff / kCols) + g, last)) return;
+    if (threadIdx.x < kCols)
+        for (int m = m0; m < m1; ++m) {
+            const size_t row = (size_t) a.grp_ent[m] * a.n_ff + g * kCols + threadIdx.x;
+            a.h[row] = swiglu(*(volatile const float*) &a.h[row], *(volatile const float*) &a.u[row], a.limit);
+        }
+}
+template <int KA, int KB, int cb, bool NT = false>
+__global__ void EXL3_BOUNDS(2) win_down_mix2_kernel(const KWin a, const KMix mx) {
+    __shared__ __align__(16) Mix2Smem<KA, KB> sm;
+    const int grp = blockIdx.y, g = blockIdx.x;
+    if (grp >= *a.n_groups) return;
+    const unsigned long long ptr = a.grp_ptr[grp];
+    const int c = mix_cls(mx, ptr), k2 = mx.k2[c][2];
+    const uint8_t* blob = blob_at(ptr);
+    const int warp = threadIdx.x >> 5;
+    const int m0 = a.grp_start[grp], m1 = a.grp_start[grp + 1];
+    const bool is_a = (k2 == KA);
+    for (int mm = m0; mm < m1; mm += kTok) {
+        const int nc = min(kTok, m1 - mm);
+        Xin x;
+        if (warp < nc) x.f = a.h + (size_t) a.grp_ent[mm + warp] * a.n_ff;
+        if (is_a) {
+            block_gemv<KA, cb, Xin, 1, kTok, NT>((const uint32_t*) (blob + mx.tr[c][2]), a.n_embd / 16, g * 8, 0,
+                                                 a.n_ff, x, (const uint16_t*) (blob + mx.suh[c][2]), nc, sm.a);
+        } else {
+            block_gemv<KB, cb, Xin, 1, kTok, NT>((const uint32_t*) (blob + mx.tr[c][2]), a.n_embd / 16, g * 8, 0,
+                                                 a.n_ff, x, (const uint16_t*) (blob + mx.suh[c][2]), nc, sm.b);
+        }
+        if (warp < nc)
+            block_out((is_a ? sm.a.out : sm.b.out) + warp * kCols, (const uint16_t*) (blob + mx.svh[c][2]) + g * kCols,
+                      a.part + (size_t) a.grp_ent[mm + warp] * a.n_embd + g * kCols);
+        __syncthreads();
     }
 }
 
@@ -4182,7 +4260,8 @@ static bool mix_launch(const MixedLayouts& mx, F&& f) {
 bool mixed_supported(const ExpertLayout& lay) {
     if (lay.fmt != 0 || lay.cb < 0 || lay.cb > 2) return false;
     for (int r = 0; r < 3; ++r)
-        if (lay.k2[r] != 2 && lay.k2[r] != 4 && lay.k2[r] != 6 && lay.k2[r] != 8) return false;
+        if (lay.k2[r] != 2 && lay.k2[r] != 4 && !(lay.k2[r] == 5 && lay.cb == 2) && lay.k2[r] != 6 && lay.k2[r] != 8)
+            return false;
     return true;
 }
 static bool mixed_ok(const MixedLayouts& mx, const char* what) {
@@ -4323,20 +4402,59 @@ bool win_experts(const WinArgs& a, cudaStream_t s) {
     if (a.do_experts) {
         if (a.mix.n > 0) {
             const KMix k = kmix(a.mix);
+            const bool mix_spec = [] {
+                const char* v = std::getenv("EXL3_MIX_SPEC");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
             mix_launch(a.mix, [&](auto cb) {
+                constexpr int kCB = decltype(cb)::value;
                 const dim3 gu((unsigned) (a.n_ff / kCols), (unsigned) groups, 2u),
                            dn((unsigned) (a.n_embd / kCols), (unsigned) groups);
+                bool nt = false;
 #if defined(MAYA_USE_HIP)
-                if (exl3_nt_win(w)) {
-                    win_gu_mix_kernel<decltype(cb)::value, true><<<gu, kThreads, 0, s>>>(w, k);
+                nt = exl3_nt_win(w);
+#endif
+                // Compile-time 2-class specialized dispatch when a.mix.n == 2 and both gate/up/down share a supported pair
+                auto try_mix2 = [&](auto launch_pair) -> bool {
+                    if (!mix_spec || a.mix.n != 2) return false;
+                    const int a0 = k.k2[0][0], b0 = k.k2[1][0];
+                    if (k.k2[0][1] != a0 || k.k2[1][1] != b0 || k.k2[0][2] != a0 || k.k2[1][2] != b0) return false;
+                    const int lo = a0 < b0 ? a0 : b0, hi = a0 < b0 ? b0 : a0;
+                    if (lo == 4 && hi == 6) { launch_pair(std::integral_constant<int, 4>{}, std::integral_constant<int, 6>{}); return true; }
+                    if constexpr (kCB == 2) {
+                        if (lo == 5 && hi == 6) { launch_pair(std::integral_constant<int, 5>{}, std::integral_constant<int, 6>{}); return true; }
+                    }
+                    if (lo == 4 && hi == 8) { launch_pair(std::integral_constant<int, 4>{}, std::integral_constant<int, 8>{}); return true; }
+                    if (lo == 6 && hi == 8) { launch_pair(std::integral_constant<int, 6>{}, std::integral_constant<int, 8>{}); return true; }
+                    return false;
+                };
+                if (try_mix2([&](auto ka, auto kb) {
+                        constexpr int KA = decltype(ka)::value, KB = decltype(kb)::value;
+#if defined(MAYA_USE_HIP)
+                        if (nt) {
+                            win_gu_mix2_kernel<KA, KB, kCB, true><<<gu, kThreads, 0, s>>>(w, k);
+                            EXL3_WIN_SWIGLU(w, groups, s);
+                            win_down_mix2_kernel<KA, KB, kCB, true><<<dn, kThreads, 0, s>>>(w, k);
+                            return;
+                        }
+#endif
+                        win_gu_mix2_kernel<KA, KB, kCB><<<gu, kThreads, 0, s>>>(w, k);
+                        EXL3_WIN_SWIGLU(w, groups, s);
+                        win_down_mix2_kernel<KA, KB, kCB><<<dn, kThreads, 0, s>>>(w, k);
+                    })) {
+                    return;
+                }
+#if defined(MAYA_USE_HIP)
+                if (nt) {
+                    win_gu_mix_kernel<kCB, true><<<gu, kThreads, 0, s>>>(w, k);
                     EXL3_WIN_SWIGLU(w, groups, s);
-                    win_down_mix_kernel<decltype(cb)::value, true><<<dn, kThreads, 0, s>>>(w, k);
+                    win_down_mix_kernel<kCB, true><<<dn, kThreads, 0, s>>>(w, k);
                     return;
                 }
 #endif
-                win_gu_mix_kernel<decltype(cb)::value><<<gu, kThreads, 0, s>>>(w, k);
+                win_gu_mix_kernel<kCB><<<gu, kThreads, 0, s>>>(w, k);
                 EXL3_WIN_SWIGLU(w, groups, s);
-                win_down_mix_kernel<decltype(cb)::value><<<dn, kThreads, 0, s>>>(w, k);
+                win_down_mix_kernel<kCB><<<dn, kThreads, 0, s>>>(w, k);
             });
         } else if (!dispatch<RunWin>(a.lay.k2[0], a.lay.cb, w, groups, s) ||
                    !dispatch<RunWinDown>(a.lay.k2[2], a.lay.cb, w, groups, s)) {
