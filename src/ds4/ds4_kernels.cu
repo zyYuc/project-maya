@@ -4977,16 +4977,110 @@ bool pdl_on() {
 }
 
 // MAYA_DS4_RESIDENT_SKIP_W / MAYA_DS4_RESIDENT_TOPK (MAYA_ names alias them), read once; 0 = off
+// Turbo 2.0: adaptive window-level slow-path budget trim (DS4_HELPER_SKIP_MAX_EXPERTS, opt-in 0=off).
+// Only trims when unique non-VRAM slow experts across the T-token window exceed max_slow (i.e., 8060S would
+// stall 7900 XT). Drops the lowest aggregate-weight unpinned distinct slow experts (100% protecting VRAM
+// experts, Top-min_rank picks, MTP layers, and DS4_HELPER_SKIP_PROTECT_LAYERS) and renormalizes weights.
+__global__ void route_budget_trim_kernel(int T, int k, float route_scale, float* w,
+                                         const unsigned long long* plan_ptr, Req* req, int* cpu_any,
+                                         int max_slow, int min_rank) {
+    if (threadIdx.x != 0 || blockIdx.x != 0 || req == nullptr || max_slow <= 0 || T <= 0 || k < 2) return;
+    int uid[64];
+    float uscore[64];
+    uint8_t upinned[64];
+    uint8_t udrop[64];
+    int n_uniq = 0;
+    const int eff_min_rank = min_rank < 1 ? 1 : min_rank;
+    for (int t = 0; t < T; ++t) {
+        for (int r = 0; r < k; ++r) {
+            const int id = req->ids[t][r];
+            if (id < 0 || plan_ptr[(size_t) t * kPicks + r] != 0ull) continue;
+            const float wv = w[(size_t) t * kPicks + r];
+            int rank = 0;
+            for (int q = 0; q < k; ++q) {
+                if (req->ids[t][q] < 0) continue;
+                const float wu = w[(size_t) t * kPicks + q];
+                rank += (q != r) && (wu > wv || (wu == wv && q < r));
+            }
+            int u = -1;
+            for (int j = 0; j < n_uniq; ++j)
+                if (uid[j] == id) { u = j; break; }
+            if (u < 0 && n_uniq < 64) {
+                u = n_uniq++;
+                uid[u] = id;
+                uscore[u] = 0.0f;
+                upinned[u] = 0u;
+                udrop[u] = 0u;
+            }
+            if (u >= 0) {
+                uscore[u] += wv;
+                if (rank < eff_min_rank) upinned[u] = 1u;
+            }
+        }
+    }
+    if (n_uniq <= max_slow) return;   // within budget: 100% lossless!
+    int rem = n_uniq;
+    while (rem > max_slow) {
+        int best_u = -1;
+        float best_s = 1e30f;
+        for (int u = 0; u < n_uniq; ++u) {
+            if (!udrop[u] && !upinned[u] && uscore[u] < best_s) {
+                best_s = uscore[u];
+                best_u = u;
+            }
+        }
+        if (best_u < 0) break;
+        udrop[best_u] = 1u;
+        --rem;
+    }
+    if (rem == n_uniq) return;
+    int any_slow = 0;
+    for (int t = 0; t < T; ++t) {
+        bool changed = false;
+        float sum_kept = 0.0f;
+        for (int r = 0; r < k; ++r) {
+            const int id = req->ids[t][r];
+            if (id < 0) continue;
+            bool drop = false;
+            if (plan_ptr[(size_t) t * kPicks + r] == 0ull) {
+                for (int u = 0; u < n_uniq; ++u)
+                    if (uid[u] == id && udrop[u]) { drop = true; break; }
+            }
+            if (drop) {
+                req->ids[t][r] = -1;
+                req->w[t][r] = 0.0f;
+                w[(size_t) t * kPicks + r] = 0.0f;
+                changed = true;
+            } else {
+                sum_kept += w[(size_t) t * kPicks + r];
+                if (plan_ptr[(size_t) t * kPicks + r] == 0ull) any_slow = 1;
+            }
+        }
+        if (changed && sum_kept > 0.0f) {
+            const float inv = route_scale / sum_kept;
+            for (int r = 0; r < k; ++r) {
+                if (req->ids[t][r] >= 0) {
+                    const float nw = w[(size_t) t * kPicks + r] * inv;
+                    w[(size_t) t * kPicks + r] = nw;
+                    req->w[t][r] = nw;
+                }
+            }
+        }
+    }
+    if (cpu_any != nullptr) *cpu_any = any_slow;
+}
+
 namespace {
 struct ResidentSkip {
     float w;
     int k;
     float hp_w;
     int hp_min_rank;
+    int hp_max_exp;
 };
 ResidentSkip resident_skip() {
     static const ResidentSkip rs = [] {
-        ResidentSkip r{0.0f, 0, 0.0f, 0};
+        ResidentSkip r{0.0f, 0, 0.0f, 0, 0};
         auto ge = [](const char* k1, const char* k2) -> const char* {
             if (const char* v = std::getenv(k1)) return v;
             return std::getenv(k2);
@@ -4999,6 +5093,8 @@ ResidentSkip resident_skip() {
             r.hp_w = std::max(0.0f, std::min(0.9f, (float) std::atof(v)));
         if (const char* v = ge("DS4_HELPER_SKIP_MIN_RANK", "MAYA_DS4_HELPER_SKIP_MIN_RANK"))
             r.hp_min_rank = std::max(0, std::min(kPicks, std::atoi(v)));
+        if (const char* v = ge("DS4_HELPER_SKIP_MAX_EXPERTS", "MAYA_DS4_HELPER_SKIP_MAX_EXPERTS"))
+            r.hp_max_exp = std::max(0, std::min(64, std::atoi(v)));
         return r;
     }();
     return rs;
@@ -5009,14 +5105,18 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl,
                    unsigned vl, int na0, int na1, Resp* resp, int* cpu_any, const unsigned* host_done,
-                   unsigned* count, float prior, bool is_mtp) {
+                   unsigned* count, float prior, bool is_mtp, bool skip_protect) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: req - the mailbox's ring slot - and the request's sequence)
     if (req == nullptr || host_done == nullptr) resp = nullptr;
     if (resp == nullptr) cpu_any = nullptr;
     const ResidentSkip rs = resident_skip();
+    const bool prot = is_mtp || skip_protect;
     pdl_launch(route_publish_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, vram, x, dim, idx, w, plan_ptr, req,
                vl != 0 ? bias_vl : nullptr, vl, cpu_any, rs.w, rs.k, count, prior > 0.0f ? prior : 0.0f,
-               is_mtp ? 0.0f : rs.hp_w, is_mtp ? 0 : rs.hp_min_rank);
+               prot ? 0.0f : rs.hp_w, prot ? 0 : rs.hp_min_rank);
+    if (req != nullptr && !prot && rs.hp_max_exp > 0)
+        raw_launch(route_budget_trim_kernel, 1, 1, 0, s, T, k, route_scale, w, plan_ptr, req, cpu_any, rs.hp_max_exp,
+                   rs.hp_min_rank);
     if (req != nullptr) pdl_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1, resp, cpu_any, host_done);
 }
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s) {
@@ -5031,9 +5131,10 @@ bool route_pair(const RoutePair& a, cudaStream_t s) {
         return false;
     RoutePair b = a;
     const ResidentSkip rs = resident_skip();
+    const bool prot = b.is_mtp != 0 || b.skip_protect != 0;
     b.rs_w = rs.w, b.rs_k = rs.k;
-    b.hp_skip_w = b.is_mtp ? 0.0f : rs.hp_w;
-    b.hp_skip_min_rank = b.is_mtp ? 0 : rs.hp_min_rank;
+    b.hp_skip_w = prot ? 0.0f : rs.hp_w;
+    b.hp_skip_min_rank = prot ? 0 : rs.hp_min_rank;
     static const int warp_env = [] {   // DS4_ROUTE_WARP=1 (opt-in): each block's top k by one warp, the same picks
         const char* e = std::getenv("DS4_ROUTE_WARP");
         return e != nullptr && std::atoi(e) == 1 ? 1 : 0;
@@ -5043,10 +5144,16 @@ bool route_pair(const RoutePair& a, cudaStream_t s) {
         const char* e = std::getenv("DS4_PUB_FOLD");
         return e != nullptr && std::atoi(e) == 1 ? 1 : 0;
     }();
-    if (!pub_env) b.pub_cnt = nullptr;
+    const bool do_budget_trim = !prot && rs.hp_max_exp > 0;
+    if (!pub_env || do_budget_trim) b.pub_cnt = nullptr;
     raw_launch(route_pair_kernel, dim3(2, (unsigned) b.T), 512, 0, s, b);
     if (cudaGetLastError() != cudaSuccess) return false;   // (a routing that did not go in is never published)
     if (b.pub_cnt != nullptr) return true;   // (DS4_PUB_FOLD: published by the launch's last block)
+    if (do_budget_trim) {
+        raw_launch(route_budget_trim_kernel, 1, 1, 0, s, b.T, b.k, b.route_scale, b.w, b.plan_ptr, b.req,
+                   (int*) nullptr, rs.hp_max_exp, rs.hp_min_rank);
+        if (cudaGetLastError() != cudaSuccess) return false;
+    }
     raw_launch(publish_kernel, 1, 1, 0, s, a.req, a.T, a.seq, a.na0, a.na1, (Resp*) nullptr, (int*) nullptr,
                (const unsigned*) nullptr);
     return cudaGetLastError() == cudaSuccess;

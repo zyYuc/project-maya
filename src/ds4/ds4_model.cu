@@ -1495,6 +1495,21 @@ struct Model::Impl {
     static bool helper_copy_fail(int, void*, const void*, size_t) { return false; }   // (DS4_FLOW_HELPER_FAIL=copy)
     bool helper_host_pool = ds4_env("DS4_HELPER_HOST_POOL") != nullptr && std::atoi(ds4_env("DS4_HELPER_HOST_POOL")) != 0;
     bool helper_pool_is_host = false;
+    // DS4_HELPER_SKIP_PROTECT_LAYERS="H,T" (or "N" -> H=T=N; 0=off): exempt head H and tail T MoE layers from Turbo pruning
+    std::pair<int, int> hp_skip_protect_ht = []() -> std::pair<int, int> {
+        const char* v = ds4_env("DS4_HELPER_SKIP_PROTECT_LAYERS");
+        if (v == nullptr || !*v) return {0, 0};
+        int h = 0, t = 0;
+        if (std::sscanf(v, "%d,%d", &h, &t) == 2) return {std::max(0, h), std::max(0, t)};
+        if (std::sscanf(v, "%d", &h) == 1) return {std::max(0, h), std::max(0, h)};
+        return {0, 0};
+    }();
+    bool hp_skip_protected(const Layer& l) const {
+        if (l.mtp) return true;
+        if (hp_skip_protect_ht.first > 0 && l.il < hp_skip_protect_ht.first) return true;
+        if (hp_skip_protect_ht.second > 0 && l.il >= g.nl - hp_skip_protect_ht.second) return true;
+        return false;
+    }
     std::vector<int> draft_gpu;       // DS4_DRAFT_GPU: each block's selected device, across TP groups
     bool spec_win = false;            // the window being run is a draft's verification (layer() keeps backups)
     // DS4_ROUTE_PRIOR (MAYA_DS4_ROUTE_PRIOR; CHANGES THE ANSWERS, 0 = off): a decoded token's, a verify window's and the
@@ -28002,6 +28017,7 @@ struct Model::Impl {
                 rp.m = m1;
                 rp.T = T;
                 rp.is_mtp = l.mtp ? 1 : 0;
+                rp.skip_protect = hp_skip_protected(l) ? 1 : 0;
                 rp.pub_cnt = d.pub_cnt;   // (route_pair uses it only with DS4_PUB_FOLD=1)
             }
             if (route_fusable(l, nx1, m1, D)) {   // (a GEMV not gone in reaches no routing; a routing, no publish)
@@ -28034,7 +28050,7 @@ struct Model::Impl {
                               d.plan_ptr, lead ? preq : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl,
                               na[0], na[1], lead && self_answer ? resps + slot : nullptr, d.cpu_any,
                               lane_done, mi == 0 && sq == 0 && host_free(l) ? dev_count(d, l.il) : nullptr,
-                              prior_for(l), l.mtp);
+                              prior_for(l), l.mtp, hp_skip_protected(l));
             }
             if (rh_mir() && lead && !rh_req_out(slot, T, s, err)) return false;
             {

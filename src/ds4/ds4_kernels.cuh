@@ -451,7 +451,7 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl = nullptr,
                    unsigned vl = 0, int na0 = 0, int na1 = 0, Resp* resp = nullptr, int* cpu_any = nullptr,
                    const unsigned* host_done = nullptr, unsigned* count = nullptr, float prior = 0.0f,
-                   bool is_mtp = false);
+                   bool is_mtp = false, bool skip_protect = false);
 /// Lookahead: the m picks a later layer will likely make (its gate's logits on this layer's FFN input, the routing's
 /// score + bias, the m best of n) into req->ahead[t][off ..) for the T tokens - before route_publish, which publishes them.
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s);
@@ -484,6 +484,7 @@ struct RoutePair {
     float hp_skip_w = 0.0f;   // (DS4_HELPER_SKIP_W: skip non-VRAM experts below share)
     int hp_skip_min_rank = 0;   // (DS4_HELPER_SKIP_MIN_RANK: only skip rank >= this)
     int is_mtp = 0;   // (1: MTP draft layer, never skip helper experts)
+    int skip_protect = 0;   // (1: protected head/tail layer, never skip helper experts)
     int x_sent = 0;   // (DS4_X_EARLY: req->x already copied by the router GEMV's launch - the kernel leaves it)
     int warp_topk = 0;   // (DS4_ROUTE_WARP: route_pair sets it)
     unsigned* pub_cnt = nullptr;   // (DS4_PUB_FOLD: the device's arrival count, 0 between launches - the last block publishes)

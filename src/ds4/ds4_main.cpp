@@ -4193,7 +4193,7 @@ int main(int argc, char** argv) {
     }
 #endif
     maya::ds4::Options o;
-    std::string ids_s, dump, eos = "1", ppl;
+    std::string ids_s, dump, eos = "1", ppl, ppl_dump, ppl_ref;
     int n = 0, window = 16, suffix_draft = 3;
     int graphs_check = 0;   // (--graphs-check N: the same-state graphs check - decode N eager, restore, N replayed)
     bool spec = true;
@@ -4307,6 +4307,8 @@ int main(int argc, char** argv) {
         else if (a == "--dump-logits") dump = val("--dump-logits");
         else if (a == "--graphs-check") graphs_check = std::max(1, std::atoi(val("--graphs-check").c_str()));
         else if (a == "--ppl") ppl = val("--ppl");
+        else if (a == "--ppl-dump") ppl_dump = val("--ppl-dump");
+        else if (a == "--ppl-ref") ppl_ref = val("--ppl-ref");
         else if (a == "--ablate") o.ablate = val("--ablate");
         else if (a == "--ablate-layer") o.ablate_layer = (int) num("--ablate-layer", 1, 4096, true);
         else if (a == "--ablate-scale") o.ablate_scale = (float) num("--ablate-scale", 1e-6, 1e6, false);
@@ -4522,6 +4524,26 @@ int main(int argc, char** argv) {
         int k = 0;
         std::vector<float> lg;
         const int V = m.vocab();
+        struct PplRec {
+            int32_t target_id;
+            int32_t top1_id;
+            float target_nll;
+            float tail_prob;
+            int32_t ids[64];
+            float probs[64];
+        };
+        std::FILE* f_dump = !ppl_dump.empty() ? std::fopen(ppl_dump.c_str(), "wb") : nullptr;
+        std::FILE* f_ref = !ppl_ref.empty() ? std::fopen(ppl_ref.c_str(), "rb") : nullptr;
+        if (!ppl_dump.empty() && f_dump == nullptr) {
+            std::fprintf(stderr, "maya-ds4: cannot open --ppl-dump %s\n", ppl_dump.c_str());
+            return 1;
+        }
+        if (!ppl_ref.empty() && f_ref == nullptr) {
+            std::fprintf(stderr, "maya-ds4: cannot open --ppl-ref %s\n", ppl_ref.c_str());
+            return 1;
+        }
+        double ref_nll_sum = 0.0, kl_sum = 0.0;
+        long long top1_match = 0, ref_cnt = 0;
         while (std::getline(in, line)) {
             const std::vector<int> seq = parse_ids(line);
             if (seq.size() < 2) continue;
@@ -4539,23 +4561,86 @@ int main(int argc, char** argv) {
                 fed = m.feed(seq.data(), (int) seq.size(), (int) seq.size(), err) && m.logits(lg);
             if (!fed || lg.size() < (seq.size() - 1) * (size_t) V) {
                 std::fprintf(stderr, "maya-ds4: sequence %d: %s\n", k, err.empty() ? "no logits" : err.c_str());
+                if (f_dump) std::fclose(f_dump);
+                if (f_ref) std::fclose(f_ref);
                 return 1;
             }
             double s_nll = 0.0;
             for (size_t i = 0; i + 1 < seq.size(); ++i) {   // row i: the next token's log-probability
                 const float* r = lg.data() + i * (size_t) V;
                 float mx = r[0];
-                for (int v = 1; v < V; ++v) mx = std::max(mx, r[v]);
+                int top1 = 0;
+                for (int v = 1; v < V; ++v)
+                    if (r[v] > mx) mx = r[v], top1 = v;
                 double z = 0.0;
                 for (int v = 0; v < V; ++v) z += std::exp((double) (r[v] - mx));
-                s_nll += (double) mx + std::log(z) - (double) r[seq[i + 1]];
+                const double log_z = (double) mx + std::log(z);
+                const double tok_nll = log_z - (double) r[seq[i + 1]];
+                s_nll += tok_nll;
+                if (f_dump != nullptr) {
+                    PplRec rec{};
+                    rec.target_id = seq[i + 1];
+                    rec.top1_id = top1;
+                    rec.target_nll = (float) tok_nll;
+                    int nt = 0;
+                    for (int v = 0; v < V; ++v) {
+                        const float p = (float) std::exp((double) r[v] - log_z);
+                        if (nt < 64) {
+                            rec.ids[nt] = v;
+                            rec.probs[nt] = p;
+                            ++nt;
+                        } else {
+                            int mi = 0;
+                            for (int j = 1; j < 64; ++j)
+                                if (rec.probs[j] < rec.probs[mi]) mi = j;
+                            if (p > rec.probs[mi]) {
+                                rec.ids[mi] = v;
+                                rec.probs[mi] = p;
+                            }
+                        }
+                    }
+                    double sp = 0.0;
+                    for (int j = 0; j < nt; ++j) sp += (double) rec.probs[j];
+                    rec.tail_prob = (float) std::max(0.0, 1.0 - sp);
+                    std::fwrite(&rec, sizeof rec, 1, f_dump);
+                }
+                if (f_ref != nullptr) {
+                    PplRec ref{};
+                    if (std::fread(&ref, sizeof ref, 1, f_ref) == 1) {
+                        ref_nll_sum += (double) ref.target_nll;
+                        if (top1 == ref.top1_id) ++top1_match;
+                        double kl = 0.0, q_sum = 0.0;
+                        for (int j = 0; j < 64; ++j) {
+                            const double p = (double) ref.probs[j];
+                            if (p <= 0.0) continue;
+                            const double q = std::exp((double) r[ref.ids[j]] - log_z);
+                            q_sum += q;
+                            kl += p * std::log(p / std::max(q, 1e-12));
+                        }
+                        if (ref.tail_prob > 1e-12f) {
+                            const double q_tail = std::max(1e-12, 1.0 - q_sum);
+                            kl += (double) ref.tail_prob * std::log((double) ref.tail_prob / q_tail);
+                        }
+                        kl_sum += std::max(0.0, kl);
+                        ++ref_cnt;
+                    }
+                }
             }
             nll += s_nll;
             scored += (long long) seq.size() - 1;
             std::fprintf(stderr, "ppl: sequence %d, %zu tokens: %.4f\n", k++, seq.size(), std::exp(s_nll / (double) (seq.size() - 1)));
         }
-        std::printf("perplexity %.4f over %lld tokens of %d sequences\n", scored ? std::exp(nll / (double) scored) : 0.0,
-                    scored, k);
+        if (f_dump != nullptr) std::fclose(f_dump);
+        if (f_ref != nullptr) std::fclose(f_ref);
+        const double cur_ppl = scored ? std::exp(nll / (double) scored) : 0.0;
+        std::printf("perplexity %.4f over %lld tokens of %d sequences\n", cur_ppl, scored, k);
+        if (ref_cnt > 0) {
+            const double ref_ppl = std::exp(ref_nll_sum / (double) ref_cnt);
+            const double dppl = (cur_ppl / ref_ppl - 1.0) * 100.0;
+            std::printf("ppl_ref: ref_ppl=%.4f cur_ppl=%.4f delta_ppl=%+.3f%% top1_match=%.2f%% mean_kl=%.6f over %lld tokens\n",
+                        ref_ppl, cur_ppl, dppl, 100.0 * (double) top1_match / (double) ref_cnt,
+                        kl_sum / (double) ref_cnt, ref_cnt);
+        }
         return 0;
     }
 
