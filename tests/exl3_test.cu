@@ -2712,7 +2712,7 @@ void bench_gemm_rows() {
         rows_list.clear();
         for (const char* p = v; *p;) {
             const int r = std::atoi(p);
-            if (r > 0) rows_list.push_back(std::min(r, 256));
+            if (r > 0) rows_list.push_back(std::min(r, 8192));
             while (*p && *p != ',') ++p;
             if (*p == ',') ++p;
         }
@@ -2766,14 +2766,23 @@ void bench_gemm_rows() {
             std::vector<float> w((size_t) s.k * s.n);
             cpu::exl3_inner_k2(h.tr.data(), s.n / 16, s.k, s.n, k2, cb, w.data());
             std::normal_distribution<float> nd(0.0f, 2.0f);
+            const int ref_rows = std::min(max_rows, 64);
             std::vector<uint16_t> x16((size_t) max_rows * s.k);
-            std::vector<float> xr(x16.size());
-            for (size_t i = 0; i < x16.size(); ++i) {
-                x16[i] = f16_from_f32(nd(g_rng));
-                xr[i] = f32_from_f16(x16[i]);
+            std::vector<float> xr((size_t) ref_rows * s.k);
+            for (int r = 0; r < ref_rows; ++r) {
+                for (int c = 0; c < s.k; ++c) {
+                    const uint16_t hv = f16_from_f32(nd(g_rng));
+                    x16[(size_t) r * s.k + c] = hv;
+                    xr[(size_t) r * s.k + c] = f32_from_f16(hv);
+                }
             }
-            std::vector<float> ref;
-            gemm_rows_ref(w, h.suh.data(), h.svh.data(), s.k, s.n, xr, max_rows, ref);
+            for (int r = ref_rows; r < max_rows; ++r)
+                std::memcpy(x16.data() + (size_t) r * s.k, x16.data() + (size_t) (r % ref_rows) * s.k, (size_t) s.k * sizeof(uint16_t));
+            std::vector<float> ref_base;
+            gemm_rows_ref(w, h.suh.data(), h.svh.data(), s.k, s.n, xr, ref_rows, ref_base);
+            std::vector<float> ref((size_t) max_rows * s.n);
+            for (int r = 0; r < max_rows; ++r)
+                std::memcpy(ref.data() + (size_t) r * s.n, ref_base.data() + (size_t) (r % ref_rows) * s.n, (size_t) s.n * sizeof(float));
             const std::vector<float> y0 = rand_x(max_rows * s.n);
             uint16_t* d_x = dev_copy(x16);
             float* d_y = nullptr;
