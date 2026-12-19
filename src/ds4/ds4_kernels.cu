@@ -4981,10 +4981,15 @@ bool pdl_on() {
 // Only trims when unique non-VRAM slow experts across the T-token window exceed max_slow (i.e., 8060S would
 // stall 7900 XT). Drops the lowest aggregate-weight unpinned distinct slow experts (100% protecting VRAM
 // experts, Top-min_rank picks, MTP layers, and DS4_HELPER_SKIP_PROTECT_LAYERS) and renormalizes weights.
-__global__ void route_budget_trim_kernel(int T, int k, float route_scale, float* w,
+__global__ void route_budget_trim_kernel(int T, int k, float route_scale, const int* idx, float* w,
                                          const unsigned long long* plan_ptr, Req* req, int* cpu_any,
                                          int max_slow, int min_rank) {
-    if (threadIdx.x != 0 || blockIdx.x != 0 || req == nullptr || max_slow <= 0 || T <= 0 || k < 2) return;
+    if (threadIdx.x != 0 || blockIdx.x != 0 || (req == nullptr && idx == nullptr) || max_slow <= 0 || T <= 0 || k < 2)
+        return;
+    auto pick_id = [&](int t, int r) -> int {
+        if (req != nullptr) return req->ids[t][r];
+        return w[(size_t) t * kPicks + r] > 0.0f ? idx[(size_t) t * kPicks + r] : -1;
+    };
     int uid[64];
     float uscore[64];
     uint8_t upinned[64];
@@ -4993,12 +4998,12 @@ __global__ void route_budget_trim_kernel(int T, int k, float route_scale, float*
     const int eff_min_rank = min_rank < 1 ? 1 : min_rank;
     for (int t = 0; t < T; ++t) {
         for (int r = 0; r < k; ++r) {
-            const int id = req->ids[t][r];
+            const int id = pick_id(t, r);
             if (id < 0 || plan_ptr[(size_t) t * kPicks + r] != 0ull) continue;
             const float wv = w[(size_t) t * kPicks + r];
             int rank = 0;
             for (int q = 0; q < k; ++q) {
-                if (req->ids[t][q] < 0) continue;
+                if (pick_id(t, q) < 0) continue;
                 const float wu = w[(size_t) t * kPicks + q];
                 rank += (q != r) && (wu > wv || (wu == wv && q < r));
             }
@@ -5039,7 +5044,7 @@ __global__ void route_budget_trim_kernel(int T, int k, float route_scale, float*
         bool changed = false;
         float sum_kept = 0.0f;
         for (int r = 0; r < k; ++r) {
-            const int id = req->ids[t][r];
+            const int id = pick_id(t, r);
             if (id < 0) continue;
             bool drop = false;
             if (plan_ptr[(size_t) t * kPicks + r] == 0ull) {
@@ -5047,8 +5052,10 @@ __global__ void route_budget_trim_kernel(int T, int k, float route_scale, float*
                     if (uid[u] == id && udrop[u]) { drop = true; break; }
             }
             if (drop) {
-                req->ids[t][r] = -1;
-                req->w[t][r] = 0.0f;
+                if (req != nullptr) {
+                    req->ids[t][r] = -1;
+                    req->w[t][r] = 0.0f;
+                }
                 w[(size_t) t * kPicks + r] = 0.0f;
                 changed = true;
             } else {
@@ -5059,10 +5066,10 @@ __global__ void route_budget_trim_kernel(int T, int k, float route_scale, float*
         if (changed && sum_kept > 0.0f) {
             const float inv = route_scale / sum_kept;
             for (int r = 0; r < k; ++r) {
-                if (req->ids[t][r] >= 0) {
+                if (pick_id(t, r) >= 0) {
                     const float nw = w[(size_t) t * kPicks + r] * inv;
                     w[(size_t) t * kPicks + r] = nw;
-                    req->w[t][r] = nw;
+                    if (req != nullptr) req->w[t][r] = nw;
                 }
             }
         }
@@ -5114,9 +5121,9 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
     pdl_launch(route_publish_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, vram, x, dim, idx, w, plan_ptr, req,
                vl != 0 ? bias_vl : nullptr, vl, cpu_any, rs.w, rs.k, count, prior > 0.0f ? prior : 0.0f,
                prot ? 0.0f : rs.hp_w, prot ? 0 : rs.hp_min_rank);
-    if (req != nullptr && !prot && rs.hp_max_exp > 0)
-        raw_launch(route_budget_trim_kernel, 1, 1, 0, s, T, k, route_scale, w, plan_ptr, req, cpu_any, rs.hp_max_exp,
-                   rs.hp_min_rank);
+    if (!prot && rs.hp_max_exp > 0)
+        raw_launch(route_budget_trim_kernel, 1, 1, 0, s, T, k, route_scale, idx, w, plan_ptr, req, cpu_any,
+                   rs.hp_max_exp, rs.hp_min_rank);
     if (req != nullptr) pdl_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1, resp, cpu_any, host_done);
 }
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s) {
@@ -5150,7 +5157,7 @@ bool route_pair(const RoutePair& a, cudaStream_t s) {
     if (cudaGetLastError() != cudaSuccess) return false;   // (a routing that did not go in is never published)
     if (b.pub_cnt != nullptr) return true;   // (DS4_PUB_FOLD: published by the launch's last block)
     if (do_budget_trim) {
-        raw_launch(route_budget_trim_kernel, 1, 1, 0, s, b.T, b.k, b.route_scale, b.w, b.plan_ptr, b.req,
+        raw_launch(route_budget_trim_kernel, 1, 1, 0, s, b.T, b.k, b.route_scale, b.idx, b.w, b.plan_ptr, b.req,
                    (int*) nullptr, rs.hp_max_exp, rs.hp_min_rank);
         if (cudaGetLastError() != cudaSuccess) return false;
     }
