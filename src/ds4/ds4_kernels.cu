@@ -6497,6 +6497,23 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
             pdl_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
                        heads, d, scale, out, Finish());
         else
+#else
+        static const bool hip_attn_pre1 = []() {
+            const char* e = std::getenv("MAYA_DS4_ATTN_PRE1");
+            if (!e) e = std::getenv("DS4_ATTN_PRE1");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        if (T == 1 && hip_attn_pre1) {
+            if (fin != nullptr && fin->pdst == nullptr && fin->q8 == nullptr && fin->vpp >= 1 && d <= kFinMax * kThreads) {
+                pdl_launch(sparse_attn_kernel<true, 8, false, true>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr,
+                           scr->cap, a, sink, heads, d, scale, out, *fin);
+                if (fin_done != nullptr) *fin_done = true;
+            } else {
+                pdl_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
+                           heads, d, scale, out, Finish());
+            }
+            return;
+        }
 #endif
         if (pre == 8)
             pdl_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
@@ -6549,7 +6566,15 @@ bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, con
                    heads, d, scale, out, Finish());
     else
 #else
-    (void) one;
+    static const bool hip_attn_pre1_rows = []() {
+        const char* e = std::getenv("MAYA_DS4_ATTN_PRE1");
+        if (!e) e = std::getenv("DS4_ATTN_PRE1");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    if (one && hip_attn_pre1_rows)
+        pdl_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
+                   heads, d, scale, out, Finish());
+    else
 #endif
         pdl_launch(sparse_attn_kernel<true, 0>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
                    heads, d, scale, out, Finish());
@@ -7244,6 +7269,22 @@ WaitValue32 ar_wait_fn() {
     return f;
 }
 }  // namespace
+#else
+namespace {
+bool hip_ar_back_dma_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("MAYA_DS4_AR_BACK_DMA");
+        if (!e) e = std::getenv("DS4_AR_BACK_DMA");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    if (!on) return false;
+    int dev = 0, can_wait = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return false;
+    if (hipDeviceGetAttribute(&can_wait, hipDeviceAttributeCanUseStreamWaitValue, dev) != hipSuccess || can_wait == 0)
+        return false;
+    return true;
+}
+}  // namespace
 #endif
 
 // a chunk's sum read back (DS4_AR_BACK_DMA=1, where the driver has stream waits): the stream itself waits for each
@@ -7279,6 +7320,29 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
                            (float4*) x + p0, (const uint2*) own + p0, p1 - p0, 0, 0);
             }
             if (!ok) {   // (the driver refused the wait: this piece on, as the kernels read them)
+                for (int q = p; q < NP; ++q) {
+                    const int q0 = std::min(n4, q * P4), q1 = std::min(n4, q0 + P4);
+                    pdl_launch(wait_flags_kernel, 1, 32, 0, s, a.bflags + (((size_t) nm * a.slots + slot) * kArBlocks + q) * 8, 1, 0, seq);
+                    if (q1 > q0)
+                        pdl_launch(ar_from16_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(q1 - q0, kThreads))), kThreads, 0, s, (float4*) x, hsum, q1, q1, q1, q0);
+                }
+            }
+        }
+        return;
+    }
+#else
+    if (hip_ar_back_dma_enabled()) {
+        bool ok = true;
+        for (int p = 0; p < NP && ok; ++p) {
+            const int p0 = std::min(n4, p * P4), p1 = std::min(n4, p0 + P4);
+            const unsigned* f = a.bflags + (((size_t) nm * a.slots + slot) * kArBlocks + p) * 8;
+            ok = hipStreamWaitValue32((hipStream_t) s, const_cast<unsigned*>(f), seq, hipStreamWaitValueGte) == hipSuccess;
+            if (ok && p1 > p0) {
+                cudaMemcpyAsync(own + p0, hsum + p0, (size_t) (p1 - p0) * 8, cudaMemcpyHostToDevice, s);
+                pdl_launch(ar_from16_kernel, std::max(1, std::min(1024, cdiv(p1 - p0, kThreads))), kThreads, 0, s,
+                           (float4*) x + p0, (const uint2*) own + p0, p1 - p0, 0, 0);
+            }
+            if (!ok) {
                 for (int q = p; q < NP; ++q) {
                     const int q0 = std::min(n4, q * P4), q1 = std::min(n4, q0 + P4);
                     pdl_launch(wait_flags_kernel, 1, 32, 0, s, a.bflags + (((size_t) nm * a.slots + slot) * kArBlocks + q) * 8, 1, 0, seq);
