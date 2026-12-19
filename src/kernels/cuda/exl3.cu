@@ -3333,17 +3333,19 @@ template <int K2, int cb> struct RunHipRows {
     }
 };
 #if defined(MAYA_USE_HIP)
-static bool wmma_shape_dense() {
+static int wmma_shape_dense_min_blk() {
     static const bool off = std::getenv("EXL3_WMMA_SHAPE") != nullptr && std::atoi(std::getenv("EXL3_WMMA_SHAPE")) == 0;
-    static signed char known[64] = {};
+    static int min_blk_cache[64] = {};
     int dev = -1;
-    cudaGetDevice(&dev);
-    if (off || dev < 0 || dev >= 64) return false;
-    if (known[dev] == 0) {
-        cudaDeviceProp p;
-        known[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx11", 5) == 0 ? 1 : -1;
+    if (off || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
+    if (min_blk_cache[dev] == 0) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx11", 5) == 0)
+            min_blk_cache[dev] = p.multiProcessorCount >= 32 ? 48 : 32;
+        else
+            min_blk_cache[dev] = -1;
     }
-    return known[dev] == 1;
+    return min_blk_cache[dev] > 0 ? min_blk_cache[dev] : 0;
 }
 
 template <int K2, int cb, int NR, bool Perm>
@@ -3379,8 +3381,7 @@ template <int K2, int cb> struct RunWmmaMv {
     static void run(const Mat& m, const float* x, size_t x_cs, float* y, size_t y_cs, const float* bias, float alpha, int ncol, const int* skip, cudaStream_t s) {
         const int nblk = m.n / kCols;
         if constexpr (K2 == 4 || K2 == 5 || K2 == 6 || K2 == 8) {
-            if (wmma_shape_dense()) {
-                const int min_blk = sm_count() >= 32 ? 48 : 32;
+            if (const int min_blk = wmma_shape_dense_min_blk(); min_blk > 0) {
                 if (ncol >= 32 && ((ncol + 31) / 32) * nblk >= min_blk) {
                     wmma_mv8_kernel<K2, cb, 32, true><<<dim3((ncol + 31) / 32, nblk), kThreads, 0, s>>>(m, x, x_cs, y, y_cs, bias, alpha, ncol, skip);
                     return;
@@ -3441,12 +3442,11 @@ template <int K2, int cb> struct RunWmmaRows {
     static void run(const Mat& m, const uint16_t* x, int ldx, int rows, float* y, int ldy, float beta, cudaStream_t s) {
         const int nblk = m.n / kCols;
         if constexpr (K2 == 4 || K2 == 5 || K2 == 6 || K2 == 8) {
-            if (wmma_shape_dense()) {
+            if (const int min_blk = wmma_shape_dense_min_blk(); min_blk > 0) {
                 static const int force_nr = []() {
                     const char* v = std::getenv("EXL3_WMMA_GEMM_NR");
                     return v && *v ? std::atoi(v) : 0;
                 }();
-                const int min_blk = sm_count() >= 32 ? 48 : 32;
                 int nr = force_nr;
                 if (nr != 16 && nr != 32 && nr != 64) {
                     if (rows >= 128 && ((rows + 63) / 64) * nblk >= min_blk) nr = 64;
