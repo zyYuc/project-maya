@@ -3519,6 +3519,55 @@ __global__ void __launch_bounds__(1024) argmax_share_kernel(const float* __restr
         *(volatile unsigned*) (slot + 2) = seq;
     }
 }
+#if defined(MAYA_USE_HIP)
+// DS4_HIP_SPIN_SLEEP: RDNA3 s_sleep backoff (0=off, 1=light 1/2, 2=balanced 1/1->2->4, 3=eco 2/4)
+__device__ int g_hip_spin_sleep = 0;
+
+static inline void hip_spin_sleep_sync() {
+    static const int mode = []() {
+        const char* e = std::getenv("MAYA_DS4_HIP_SPIN_SLEEP");
+        if (!e) e = std::getenv("DS4_HIP_SPIN_SLEEP");
+        if (!e || !*e) return 0;
+        const int v = std::atoi(e);
+        return v < 0 ? 0 : (v > 3 ? 3 : v);
+    }();
+    if (mode == 0) return;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
+    static std::atomic<unsigned long long> synced{0ull};
+    const unsigned long long bit = 1ull << (unsigned) dev;
+    if ((synced.load(std::memory_order_acquire) & bit) != 0ull) return;
+    if (hipMemcpyToSymbol(HIP_SYMBOL(g_hip_spin_sleep), &mode, sizeof(mode)) == hipSuccess)
+        synced.fetch_or(bit, std::memory_order_release);
+}
+#else
+static inline void hip_spin_sleep_sync() {}
+#endif
+
+template <int CudaNs, bool LongSpin>
+__device__ __forceinline__ void ds4_spin_pause(int iter = 0) {
+#if defined(MAYA_USE_HIP)
+    const int m = g_hip_spin_sleep;
+    if (m <= 0) return;
+    if constexpr (LongSpin) {
+        if (m == 1) __builtin_amdgcn_s_sleep(2);
+        else if (m == 2) {
+            if (iter < 8) __builtin_amdgcn_s_sleep(1);
+            else if (iter < 32) __builtin_amdgcn_s_sleep(2);
+            else __builtin_amdgcn_s_sleep(4);
+        } else __builtin_amdgcn_s_sleep(4);
+    } else {
+        if (m <= 2) __builtin_amdgcn_s_sleep(1);
+        else __builtin_amdgcn_s_sleep(2);
+    }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    (void) iter;
+    __nanosleep(CudaNs);
+#else
+    (void) iter;
+#endif
+}
+
 // every member's share argmax of this step (slots nm apart) -> the global one into *tok, and its E row (host-mapped
 // BF16 [V][R]) into erow for the next step's bias
 __global__ void markov_pick_kernel(const unsigned* slots, int nm, unsigned seq, int* tok, const uint16_t* E,
@@ -3529,9 +3578,7 @@ __global__ void markov_pick_kernel(const unsigned* slots, int nm, unsigned seq, 
     __shared__ int si[256];
     if ((int) threadIdx.x < nm) {   // (each member's slot read by a thread of its own: host memory, a PCIe round trip each)
         while ((int) (*(volatile const unsigned*) (slots + (size_t) threadIdx.x * 4 + 2) - seq) < 0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-            __nanosleep(32);
-#endif
+            ds4_spin_pause<32, false>();
         }
         sv[threadIdx.x] = __uint_as_float(*(volatile const unsigned*) (slots + (size_t) threadIdx.x * 4));
         si[threadIdx.x] = (int) *(volatile const unsigned*) (slots + (size_t) threadIdx.x * 4 + 1);
@@ -4002,10 +4049,9 @@ __global__ void publish_kernel(Req* req, int T, unsigned seq, int na0, int na1, 
 __global__ void wait_seq_kernel(const unsigned* seq_ptr, unsigned seq) {
     pdl_wait();
     if (threadIdx.x != 0) return;
+    int spin_it = 0;
     while (*(volatile const unsigned*) seq_ptr != seq) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-        __nanosleep(200);
-#endif
+        ds4_spin_pause<200, true>(spin_it++);
     }
     __threadfence_system();
     pdl_trigger();   // (only now: a kernel waiting behind a spin could hold the multiprocessors its flag's writer needs)
@@ -4019,10 +4065,9 @@ __global__ void __launch_bounds__(256) wait_seq_pf_kernel(const unsigned* seq_pt
     pdl_wait();
     if (blockIdx.x == 0) {
         if (threadIdx.x != 0) return;
+        int spin_it = 0;
         while (*(volatile const unsigned*) seq_ptr != seq) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-            __nanosleep(200);
-#endif
+            ds4_spin_pause<200, true>(spin_it++);
         }
         __threadfence_system();
         *(volatile unsigned*) stop = tok;
@@ -4057,10 +4102,9 @@ __global__ void __launch_bounds__(256) helper_take_kernel(const Req* req, unsign
     __shared__ int live;
     if (threadIdx.x == 0) {   // (the request in host-mapped memory: read as the host's answers are, volatile)
         unsigned v;
+        int spin_it = 0;
         while ((int) ((v = *(volatile const unsigned*) &req->seq) - seq) < 0 && *(volatile const unsigned*) quit == 0u) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-            __nanosleep(200);
-#endif
+            ds4_spin_pause<200, true>(spin_it++);
         }
         __threadfence_system();
         live = v == seq;
@@ -4149,9 +4193,7 @@ __global__ void __launch_bounds__(kThreads) xfer_put_kernel(const Xfer x, unsign
 
 __device__ __forceinline__ void wait_at_least(const unsigned* flag, unsigned seq) {
     while ((int) (*(volatile const unsigned*) flag - seq) < 0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-        __nanosleep(100);
-#endif
+        ds4_spin_pause<100, false>();
     }
 }
 
@@ -5166,11 +5208,13 @@ bool route_pair(const RoutePair& a, cudaStream_t s) {
     return cudaGetLastError() == cudaSuccess;
 }
 void wait_seq(const unsigned* seq_ptr, unsigned seq, cudaStream_t s) {
+    hip_spin_sleep_sync();
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the answer's ring slot and the sequence it must reach)
     pdl_launch(wait_seq_kernel, 1, 32, 0, s, seq_ptr, seq);
 }
 void wait_seq_pf(const unsigned* seq_ptr, unsigned seq, const PfSet& pf, unsigned* stop, unsigned tok, int blocks,
                  cudaStream_t s) {
+    hip_spin_sleep_sync();
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the answer's ring slot and the sequence it must reach)
     pdl_launch(wait_seq_pf_kernel, 1 + std::max(1, blocks), 256, 0, s, seq_ptr, seq, pf, stop, tok);
 }
@@ -5241,6 +5285,7 @@ void add_part_rows(float* out, int T, int dim, const float* part, size_t stride,
 }
 void helper_take(const Req* req, unsigned seq, int k, int dim, const unsigned long long* tab, int n,
                  unsigned long long* plan, float* w, float* x, unsigned* ack, const unsigned* quit, cudaStream_t s) {
+    hip_spin_sleep_sync();
     helper_take_kernel<<<1, 256, 0, s>>>(req, seq, k, dim, tab, n, plan, w, x, ack, quit);
 }
 void signal_seq(unsigned* flag, unsigned seq, cudaStream_t s) {
@@ -6452,6 +6497,23 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
             pdl_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
                        heads, d, scale, out, Finish());
         else
+#else
+        static const bool hip_attn_pre1 = []() {
+            const char* e = std::getenv("MAYA_DS4_ATTN_PRE1");
+            if (!e) e = std::getenv("DS4_ATTN_PRE1");
+            return (e && *e && std::atoi(e) != 0) ? 1 : 0;
+        }();
+        if (T == 1 && hip_attn_pre1) {
+            if (fin != nullptr && fin->pdst == nullptr && fin->q8 == nullptr && fin->vpp >= 1 && d <= kFinMax * kThreads) {
+                pdl_launch(sparse_attn_kernel<true, 8, false, true>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr,
+                           scr->cap, a, sink, heads, d, scale, out, *fin);
+                if (fin_done != nullptr) *fin_done = true;
+            } else {
+                pdl_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
+                           heads, d, scale, out, Finish());
+            }
+            return;
+        }
 #endif
         if (pre == 8)
             pdl_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
@@ -6504,7 +6566,15 @@ bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, con
                    heads, d, scale, out, Finish());
     else
 #else
-    (void) one;
+    static const bool hip_attn_pre1_rows = []() {
+        const char* e = std::getenv("MAYA_DS4_ATTN_PRE1");
+        if (!e) e = std::getenv("DS4_ATTN_PRE1");
+        return (e && *e && std::atoi(e) != 0) ? 1 : 0;
+    }();
+    if (one && hip_attn_pre1_rows)
+        pdl_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
+                   heads, d, scale, out, Finish());
+    else
 #endif
         pdl_launch(sparse_attn_kernel<true, 0>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
                    heads, d, scale, out, Finish());
@@ -6583,6 +6653,7 @@ void argmax_share(const float* row, int vn, int v0, unsigned* slot, unsigned seq
 }
 void markov_pick(const unsigned* slots, int nm, unsigned seq, int* tok, const uint16_t* E, uint16_t* erow, int R,
                  cudaStream_t s) {
+    hip_spin_sleep_sync();
     pdl_launch(markov_pick_kernel, 1, 256, 0, s, slots, nm, seq, tok, E, erow, R);
 }
 void confidence(const float* x, const uint16_t* E, const int* tok, const float* w, int T, int dim, int R, float* out,
@@ -6643,12 +6714,14 @@ void win_submit(cudaStream_t s) {
 #endif
 }
 void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s) {
+    hip_spin_sleep_sync();
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the hand-off's sequence)
     const size_t total = xfer_units(x);
     const int blocks = (int) std::max<size_t>(1, std::min<size_t>(64, (total + kThreads - 1) / kThreads));
     pdl_launch(xfer_get_kernel, blocks, kThreads, 0, s, x, flag, seq);
 }
 void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s) {
+    hip_spin_sleep_sync();
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the flags' sequences)
     if (n > 0) pdl_launch(wait_flags_kernel, 1, 32, 0, s, flags, n, stride, seq);
 }
@@ -6703,6 +6776,7 @@ static bool hc_post_reduce_shape(const float* x, int n, const HcPost& hp) {
 
 bool allreduce_hc_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
                        const HcPost& hp, unsigned modes, bool keep_post) {
+    hip_spin_sleep_sync();
     graphs::Dyn dyn;
     if (a.nm == 2 && mi >= 0 && mi < 2 && a.slots > 0 && a.data != nullptr && a.stride >= size_t(n) &&
         a.stride % 4 == 0 && !(reinterpret_cast<uintptr_t>(a.data) & 15u) && hc_post_reduce_shape(x, n, hp)) {
@@ -6756,6 +6830,7 @@ bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, uns
     return false;
 }
 void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s) {
+    hip_spin_sleep_sync();
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the collective's sequence and its slot)
     const int slot = (int) (seq % (unsigned) a.slots);
     if (a.nm == 2 && a.ar2 > 0 && a.pflags != nullptr) {   // (DS4_AR2: the put and the sums in one pipelined launch)
@@ -6904,6 +6979,7 @@ static void allreduce_dma_f32(float* x, int n, const ArGroup& a, int mi, unsigne
 
 void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void* scratch, cudaStream_t s,
                    const ArAux* aux) {
+    hip_spin_sleep_sync();
     const int slot = (int) (seq % (unsigned) a.slots), nm = a.nm;
     const int n4 = n / 4, cq = (n4 + nm - 1) / nm;
     const int c0 = std::min(n4, mi * cq), c1 = std::min(n4, (mi + 1) * cq);
@@ -7193,6 +7269,22 @@ WaitValue32 ar_wait_fn() {
     return f;
 }
 }  // namespace
+#else
+namespace {
+bool hip_ar_back_dma_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("MAYA_DS4_AR_BACK_DMA");
+        if (!e) e = std::getenv("DS4_AR_BACK_DMA");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    if (!on) return false;
+    int dev = 0, can_wait = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return false;
+    if (hipDeviceGetAttribute(&can_wait, hipDeviceAttributeCanUseStreamWaitValue, dev) != hipSuccess || can_wait == 0)
+        return false;
+    return true;
+}
+}  // namespace
 #endif
 
 // a chunk's sum read back (DS4_AR_BACK_DMA=1, where the driver has stream waits): the stream itself waits for each
@@ -7201,6 +7293,7 @@ WaitValue32 ar_wait_fn() {
 // ring's copies (76 MB: 20.5 ms against 11.5, an RTX 5060 Ti on PCIe 3.0 x8) and spun on the flag on the GPU
 void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, int mi, unsigned seq, void* scratch,
                     cudaStream_t s, const ArAux& aux) {
+    hip_spin_sleep_sync();
     const int slot = (int) (seq % (unsigned) a.slots), nm = a.nm, n4 = n / 4, NP = ar_host_pieces(), P4 = cdiv(n4, NP);
     const int fs = a.slots * kArBlocks * 8;
     uint2* own = (uint2*) scratch;
@@ -7227,6 +7320,29 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
                            (float4*) x + p0, (const uint2*) own + p0, p1 - p0, 0, 0);
             }
             if (!ok) {   // (the driver refused the wait: this piece on, as the kernels read them)
+                for (int q = p; q < NP; ++q) {
+                    const int q0 = std::min(n4, q * P4), q1 = std::min(n4, q0 + P4);
+                    pdl_launch(wait_flags_kernel, 1, 32, 0, s, a.bflags + (((size_t) nm * a.slots + slot) * kArBlocks + q) * 8, 1, 0, seq);
+                    if (q1 > q0)
+                        pdl_launch(ar_from16_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(q1 - q0, kThreads))), kThreads, 0, s, (float4*) x, hsum, q1, q1, q1, q0);
+                }
+            }
+        }
+        return;
+    }
+#else
+    if (hip_ar_back_dma_enabled()) {
+        bool ok = true;
+        for (int p = 0; p < NP && ok; ++p) {
+            const int p0 = std::min(n4, p * P4), p1 = std::min(n4, p0 + P4);
+            const unsigned* f = a.bflags + (((size_t) nm * a.slots + slot) * kArBlocks + p) * 8;
+            ok = hipStreamWaitValue32((hipStream_t) s, const_cast<unsigned*>(f), seq, hipStreamWaitValueGte) == hipSuccess;
+            if (ok && p1 > p0) {
+                cudaMemcpyAsync(own + p0, hsum + p0, (size_t) (p1 - p0) * 8, cudaMemcpyHostToDevice, s);
+                pdl_launch(ar_from16_kernel, std::max(1, std::min(1024, cdiv(p1 - p0, kThreads))), kThreads, 0, s,
+                           (float4*) x + p0, (const uint2*) own + p0, p1 - p0, 0, 0);
+            }
+            if (!ok) {
                 for (int q = p; q < NP; ++q) {
                     const int q0 = std::min(n4, q * P4), q1 = std::min(n4, q0 + P4);
                     pdl_launch(wait_flags_kernel, 1, 32, 0, s, a.bflags + (((size_t) nm * a.slots + slot) * kArBlocks + q) * 8, 1, 0, seq);

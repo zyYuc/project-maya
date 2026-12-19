@@ -598,6 +598,24 @@ __device__ __forceinline__ void slice_frags(const uint32_t (&w)[Words<K2>::R], u
         decode_states<cb>(s, f);
         return;
     }
+    if constexpr (Perm && K2 == 6) {
+        constexpr int NW = 24;
+        const int p = lane * 8;
+        const int b1 = (p + 257) * 3, b0 = b1 - 16, b2 = b1 + 21;
+        const int i0 = b0 >> 5, i2 = (b2 - 1) >> 5, s2 = ((i2 + 1) << 5) - b2;
+        const int v = (int) w[0];
+        const uint32_t a = (uint32_t) __builtin_amdgcn_ds_bpermute((i0 % NW) << 2, v);
+        const uint32_t b = (uint32_t) __builtin_amdgcn_ds_bpermute((i2 % NW) << 2, v);
+        const uint32_t hi = fsh32(b, a, s2), lo = fsh32(hi, a >> s2, 12);
+        uint32_t s[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            s[7 - j] = hi >> (3 * j);
+            s[3 - j] = lo >> (3 * j);
+        }
+        decode_states<cb, Pk>(s, f);
+        return;
+    }
 #endif
     if constexpr (K2 == 8) {
         uint32_t s[8];
@@ -2750,7 +2768,7 @@ struct WmmaSmem {   // (out, xb and wt at the same offsets for every K2: the mix
 // gfx11's shaped kernels: out over xb (out is written only once every warp has read xb's last chunk), so a block's
 // LDS no longer caps the waves a SIMD below what its registers allow (a 32-row gate / up block: 57 -> 41 KB, with the
 // gate in registers 24 KB; two blocks a WGP were 4 waves a SIMD)
-template <int K2, int NR>
+template <int K2, int NR, bool NoStage = false>
 struct WmmaSmem11 {
     static constexpr bool kUnion = true;
     union {
@@ -2758,7 +2776,7 @@ struct WmmaSmem11 {
         __half xb[2 * NR * kXS];
     };
     uint32_t wt[kWarps * 16 * kWtP11];
-    uint32_t stage[kWarps * 4 * K2];
+    uint32_t stage[NoStage ? 1 : kWarps * 4 * K2];
 };
 #if defined(MAYA_USE_HIP) && defined(__GFX11__)
 #define EXL3_WMMA 1
@@ -3146,7 +3164,8 @@ __device__ __forceinline__ void wmma_set_body(const SetArgs& a, const float* x, 
     __shared__ __align__(16) Rdna4Smem<NR> sm;
 #else
     // (wmma: 256-bit aligned operands; the shaped kernels: out over xb)
-    __shared__ __align__(32) typename std::conditional<Shaped, WmmaSmem11<K2, NR>, WmmaSmem<K2, NR>>::type sm;
+    constexpr bool kNoStage = (Perm && (K2 == 4 || K2 == 5 || K2 == 6)) || (K2 == 8);
+    __shared__ __align__(32) typename std::conditional<Shaped, WmmaSmem11<K2, NR, kNoStage>, WmmaSmem<K2, NR>>::type sm;
 #endif
     // the shaped kernels' 32-row blocks: the gate in registers (-13 to -15 % kernel time from 128 rows a set); their
     // 16-row blocks keep it in LDS (in registers 1-8 rows a set lost up to 2 %)
@@ -3314,53 +3333,80 @@ template <int K2, int cb> struct RunHipRows {
     }
 };
 #if defined(MAYA_USE_HIP)
-template <int K2, int cb>
-__global__ void __launch_bounds__(kThreads) wmma_mv_kernel(Mat m, const float* x, size_t x_cs, float* y,
-                                                            size_t y_cs, const float* bias, float alpha, int ncol,
-                                                            const int* skip) {
-    __shared__ __align__(32) WmmaSmem11<K2, 16> sm;
+static int wmma_shape_dense_min_blk() {
+    static const bool off = std::getenv("EXL3_WMMA_SHAPE") != nullptr && std::atoi(std::getenv("EXL3_WMMA_SHAPE")) == 0;
+    static int min_blk_cache[64] = {};
+    int dev = -1;
+    if (off || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
+    if (min_blk_cache[dev] == 0) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx11", 5) == 0)
+            min_blk_cache[dev] = p.multiProcessorCount >= 32 ? 48 : 32;
+        else
+            min_blk_cache[dev] = -1;
+    }
+    return min_blk_cache[dev] > 0 ? min_blk_cache[dev] : 0;
+}
+
+template <int K2, int cb, int NR, bool Perm>
+__device__ __forceinline__ void wmma_mv_body(Mat m, const float* x, size_t x_cs, float* y, size_t y_cs,
+                                             const float* bias, float alpha, int ncol, const int* skip) {
+    constexpr bool kNoStage = (Perm && (K2 == 4 || K2 == 5 || K2 == 6)) || (K2 == 8);
+    __shared__ __align__(32) WmmaSmem11<K2, NR, kNoStage> sm;
     if (skip != nullptr && *skip != 0) return;
-    const int c0 = blockIdx.x * 16;
-    const int nc = min(16, ncol - c0);
-    const int warp = threadIdx.x >> 5;
-    Xin in[2];
+    constexpr int NJ = NR / 8;
+    const int c0 = blockIdx.x * NR, nc = min(NR, ncol - c0), warp = threadIdx.x >> 5;
+    Xin in[NJ];
 #pragma unroll
-    for (int j = 0; j < 2; ++j)
+    for (int j = 0; j < NJ; ++j)
         if (warp + j * 8 < nc) in[j].f = x + (size_t) (c0 + warp + j * 8) * x_cs;
-    block_gemm_w<K2, cb, K2, 16, false, true>(m.trellis, m.ld > 0 ? m.ld : m.n / 16, blockIdx.y * 8, 0, m.k, in,
-                                              m.suh, nc, sm);
+    block_gemm_w<K2, cb, K2, NR, Perm, true>(m.trellis, m.ld > 0 ? m.ld : m.n / 16, blockIdx.y * 8, 0, m.k, in, m.suh, nc, sm);
     const float* block_bias = bias != nullptr ? bias + blockIdx.y * kCols : nullptr;
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
+    for (int j = 0; j < NJ; ++j) {
         const int r = warp + j * 8;
-        if (r < nc)
-            epilogue(sm.out + r * kCols, m.svh + blockIdx.y * kCols, alpha, block_bias,
-                     y + (size_t) (c0 + r) * y_cs + blockIdx.y * kCols);
+        if (r < nc) epilogue(sm.out + r * kCols, m.svh + blockIdx.y * kCols, alpha, block_bias, y + (size_t) (c0 + r) * y_cs + blockIdx.y * kCols);
     }
 }
+template <int K2, int cb, int NR = 16, bool Perm = false>
+__global__ void __launch_bounds__(kThreads) wmma_mv_kernel(Mat m, const float* x, size_t x_cs, float* y, size_t y_cs, const float* bias, float alpha, int ncol, const int* skip) {
+    wmma_mv_body<K2, cb, NR, Perm>(m, x, x_cs, y, y_cs, bias, alpha, ncol, skip);
+}
+template <int K2, int cb, int NR, bool Perm>
+__global__ void __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(8)))
+wmma_mv8_kernel(Mat m, const float* x, size_t x_cs, float* y, size_t y_cs, const float* bias, float alpha, int ncol, const int* skip) {
+    wmma_mv_body<K2, cb, NR, Perm>(m, x, x_cs, y, y_cs, bias, alpha, ncol, skip);
+}
 template <int K2, int cb> struct RunWmmaMv {
-    static void run(const Mat& m, const float* x, size_t x_cs, float* y, size_t y_cs, const float* bias, float alpha,
-                    int ncol, const int* skip, cudaStream_t s) {
-        wmma_mv_kernel<K2, cb><<<dim3((ncol + 15) / 16, m.n / kCols), kThreads, 0, s>>>(m, x, x_cs, y, y_cs, bias,
-                                                                                       alpha, ncol, skip);
+    static void run(const Mat& m, const float* x, size_t x_cs, float* y, size_t y_cs, const float* bias, float alpha, int ncol, const int* skip, cudaStream_t s) {
+        const int nblk = m.n / kCols;
+        if constexpr (K2 == 4 || K2 == 5 || K2 == 6 || K2 == 8) {
+            if (const int min_blk = wmma_shape_dense_min_blk(); min_blk > 0) {
+                if (ncol >= 32 && ((ncol + 31) / 32) * nblk >= min_blk) {
+                    wmma_mv8_kernel<K2, cb, 32, true><<<dim3((ncol + 31) / 32, nblk), kThreads, 0, s>>>(m, x, x_cs, y, y_cs, bias, alpha, ncol, skip);
+                    return;
+                }
+                wmma_mv8_kernel<K2, cb, 16, true><<<dim3((ncol + 15) / 16, nblk), kThreads, 0, s>>>(m, x, x_cs, y, y_cs, bias, alpha, ncol, skip);
+                return;
+            }
+        }
+        wmma_mv_kernel<K2, cb, 16, false><<<dim3((ncol + 15) / 16, nblk), kThreads, 0, s>>>(m, x, x_cs, y, y_cs, bias, alpha, ncol, skip);
     }
 };
 
-template <int K2, int cb>
-__global__ void __launch_bounds__(kThreads) wmma_rows_kernel(Mat m, const uint16_t* x, int ldx, int rows,
-                                                             float* y, int ldy, float beta) {
-    __shared__ __align__(32) WmmaSmem11<K2, 16> sm;
-    const int row = blockIdx.x * 16;
-    const int nc = min(16, rows - row);
-    const int warp = threadIdx.x >> 5;
-    XinHalf in[2];
+template <int K2, int cb, int NR, bool Perm>
+__device__ __forceinline__ void wmma_rows_body(Mat m, const uint16_t* x, int ldx, int rows, float* y, int ldy, float beta) {
+    constexpr bool kNoStage = (Perm && (K2 == 4 || K2 == 5 || K2 == 6)) || (K2 == 8);
+    __shared__ __align__(32) WmmaSmem11<K2, NR, kNoStage> sm;
+    constexpr int NJ = NR / 8;
+    const int row = blockIdx.x * NR, nc = min(NR, rows - row), warp = threadIdx.x >> 5;
+    XinHalf in[NJ];
 #pragma unroll
-    for (int j = 0; j < 2; ++j)
+    for (int j = 0; j < NJ; ++j)
         if (warp + j * 8 < nc) in[j].h = x + (size_t) (row + warp + j * 8) * ldx;
-    block_gemm_w<K2, cb, K2, 16, false, true>(m.trellis, m.ld > 0 ? m.ld : m.n / 16, blockIdx.y * 8, 0, m.k, in,
-                                              m.suh, nc, sm);
+    block_gemm_w<K2, cb, K2, NR, Perm, true>(m.trellis, m.ld > 0 ? m.ld : m.n / 16, blockIdx.y * 8, 0, m.k, in, m.suh, nc, sm);
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
+    for (int j = 0; j < NJ; ++j) {
         const int r = warp + j * 8;
         if (r < nc) {
             const int lane = threadIdx.x & 31;
@@ -3378,9 +3424,42 @@ __global__ void __launch_bounds__(kThreads) wmma_rows_kernel(Mat m, const uint16
         }
     }
 }
+template <int K2, int cb, int NR = 16, bool Perm = false>
+__global__ void __launch_bounds__(kThreads) wmma_rows_kernel(Mat m, const uint16_t* x, int ldx, int rows, float* y, int ldy, float beta) {
+    wmma_rows_body<K2, cb, NR, Perm>(m, x, ldx, rows, y, ldy, beta);
+}
+template <int K2, int cb, int NR, bool Perm>
+__global__ void __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(8)))
+wmma_rows8_kernel(Mat m, const uint16_t* x, int ldx, int rows, float* y, int ldy, float beta) {
+    wmma_rows_body<K2, cb, NR, Perm>(m, x, ldx, rows, y, ldy, beta);
+}
+template <int K2, int cb, int NR, bool Perm>
+__global__ void __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(6)))
+wmma_rows6_kernel(Mat m, const uint16_t* x, int ldx, int rows, float* y, int ldy, float beta) {
+    wmma_rows_body<K2, cb, NR, Perm>(m, x, ldx, rows, y, ldy, beta);
+}
 template <int K2, int cb> struct RunWmmaRows {
     static void run(const Mat& m, const uint16_t* x, int ldx, int rows, float* y, int ldy, float beta, cudaStream_t s) {
-        wmma_rows_kernel<K2, cb><<<dim3((rows + 15) / 16, m.n / kCols), kThreads, 0, s>>>(m, x, ldx, rows, y, ldy, beta);
+        const int nblk = m.n / kCols;
+        if constexpr (K2 == 4 || K2 == 5 || K2 == 6 || K2 == 8) {
+            if (const int min_blk = wmma_shape_dense_min_blk(); min_blk > 0) {
+                static const int force_nr = []() {
+                    const char* v = std::getenv("EXL3_WMMA_GEMM_NR");
+                    return v && *v ? std::atoi(v) : 0;
+                }();
+                int nr = force_nr;
+                if (nr != 16 && nr != 32 && nr != 64) {
+                    if (rows >= 128 && ((rows + 63) / 64) * nblk >= min_blk) nr = 64;
+                    else if (rows >= 32 && ((rows + 31) / 32) * nblk >= min_blk) nr = 32;
+                    else nr = 16;
+                }
+                if (nr == 64) wmma_rows6_kernel<K2, cb, 64, true><<<dim3((rows + 63) / 64, nblk), kThreads, 0, s>>>(m, x, ldx, rows, y, ldy, beta);
+                else if (nr == 32) wmma_rows8_kernel<K2, cb, 32, true><<<dim3((rows + 31) / 32, nblk), kThreads, 0, s>>>(m, x, ldx, rows, y, ldy, beta);
+                else wmma_rows8_kernel<K2, cb, 16, true><<<dim3((rows + 15) / 16, nblk), kThreads, 0, s>>>(m, x, ldx, rows, y, ldy, beta);
+                return;
+            }
+        }
+        wmma_rows_kernel<K2, cb, 16, false><<<dim3((rows + 15) / 16, nblk), kThreads, 0, s>>>(m, x, ldx, rows, y, ldy, beta);
     }
 };
 #endif
@@ -4567,7 +4646,7 @@ static bool wmma_shape() {
 template <int K2, int cb> struct RunWmmaGateUp {
     static void run(const SetArgs& a, const float* x, int ldx, const int* idx, uint16_t* h, int ldh, cudaStream_t s) {
 #if defined(MAYA_USE_HIP)
-        if constexpr (K2 == 4 || K2 == 5)
+        if constexpr (K2 == 4 || K2 == 5 || K2 == 6 || K2 == 8)
             if (wmma_shape()) {
                 auto go = [&](auto nr, auto w6) {
                     constexpr int NR = decltype(nr)::value;
@@ -4595,7 +4674,7 @@ template <int K2, int cb> struct RunWmmaGateUp {
 template <int K2, int cb> struct RunWmmaDown {
     static void run(const SetArgs& a, const uint16_t* h, int ldh, float* y, int ldy, cudaStream_t s) {
 #if defined(MAYA_USE_HIP)
-        if constexpr (K2 == 4 || K2 == 5)
+        if constexpr (K2 == 4 || K2 == 5 || K2 == 6 || K2 == 8)
             if (wmma_shape()) {
                 auto go = [&](auto nr, auto w6) {
                     constexpr int NR = decltype(nr)::value;
