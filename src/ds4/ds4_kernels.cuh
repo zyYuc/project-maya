@@ -613,6 +613,10 @@ struct ArGroup {
     // (2: FP16 on the wire)
     unsigned* pflags = nullptr;
     int ar2 = 0;
+    // Optional (DS4_AR2=2, two-member groups): member 1's FP16 rows in a separate allocation (e.g. on member 1's GPU
+    // under DS4_AR2_SPLIT=1) and each member's slot stride in floats (0: stride).  FP16 wire stores 2 bytes/elem.
+    float* data_peer = nullptr;
+    size_t data_stride = 0;
 };
 constexpr int kArBlocks = 64;
 constexpr int kAr2Blocks = 64;
