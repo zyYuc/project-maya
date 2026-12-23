@@ -8038,6 +8038,8 @@ def make_handler(svc: Service):
                     self._json(ENGINE_ERROR_STATUS, engine_error_body(e, anthropic=path == "/v1/messages"))
             except EngineDied as e:
                 self._fail(503, "server_error", died_text(e))
+            except (BrokenPipeError, ConnectionResetError):
+                return
             except (RuntimeError, OSError) as e:
                 # (an engine restart that failed raises one of these off ensure_engine - the engine's own #351
                 #  promised the next request "starts it again or says why it cannot": this is the says-why half.
