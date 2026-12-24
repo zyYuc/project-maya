@@ -908,6 +908,7 @@ struct Chunk {
     int *cl_prow = nullptr, *cl_lidx = nullptr, *cl_dprow = nullptr, *cl_dlidx = nullptr;
     int cl_lcap = 0;
     cudaEvent_t cl_g = nullptr;
+    bool cl_done = true;
     unsigned arb_seq = 0;        // the group's chunk all-reduces
     ArAux ar_aux;                // (allreduce_dma's pieces: its copies out on a stream of their own)
     // the attention's sums slab by slab beside the next slab's compute: a stream of their own (its own ArAux), and
@@ -1840,12 +1841,10 @@ struct Model::Impl {
         std::vector<LaneEnt> ents;
     };
     std::mutex cl_mu;
-    std::condition_variable cl_cv;
+    std::condition_variable cl_cv, cl_done_cv;
     std::thread cl_thr;
     bool cl_stop = false;
-    bool cl_busy = false;
-    bool cl_done = true;
-    CpuLightJob cl_job;
+    std::deque<CpuLightJob> cl_q;
     // the state
     int64_t pos = 0;
     std::vector<int32_t> toks, ctoks;
@@ -8101,7 +8100,7 @@ struct Model::Impl {
     }
     // (the lead) the light experts' rows out and the helper's work in: lv their virtual slots, b the chunk's bounds
     bool light_send(Dev& d, Chunk& c, const Layer& L0, const std::vector<int>& lv, const std::vector<int>& b, int T,
-                    std::string& err) {
+                    std::string& err, const std::function<void()>& on_host_ready = {}) {
         const int D = g.dim, cap = light_cap(), R = prompt_light(), nr = T * L0.k_exp;
         cudaStream_t s = d.st;
         if (c.lt_hx == nullptr) {   // (once: the lead's buffers, the helper's stream and scratch)
@@ -8214,6 +8213,7 @@ struct Model::Impl {
         float* hy = c.lt_f16 ? c.lt_hyf : c.lt_hy;           // (their output rows: F32, the helper's with F16)
         CK(cudaEventRecord(c.lt_g, s));
         CK(cudaEventSynchronize(c.lt_g));   // (the rows are in host memory: the helper reads them there)
+        if (on_host_ready) on_host_ready();
         const int e0 = x3::launch_errors();
         bool ok = cudaSetDevice(helper_id) == cudaSuccess;
         if (ok && c.lt_f16) half_f32(c.lt_hxf, c.lt_hx16, (size_t) T * D, c.lt_st);   // (DS4_LIGHT_F16: the rows in)
@@ -8323,6 +8323,13 @@ struct Model::Impl {
         }();
         return n;
     }
+    static bool prompt_cpu_resident_only() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_PROMPT_CPU_RESIDENT_ONLY");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
     bool cpu_light_ok(const Layer& L0) const {
         return prompt_cpu_light() > 0 && file_experts && NH == 1 && L0.lay.fmt != gg::kFmtMXFP4 &&
                L0.n_cls == 1 && !L0.packed_host && !pools.empty() && pools[0] != nullptr && !c_yd.empty();
@@ -8347,9 +8354,10 @@ struct Model::Impl {
         lc.accd = c_accd.data();
         lc.yd = c_yd.data();
         if (!lc.cnt) lc.alloc_counters(kMaxNH);
+        // Default on for cpu-light: bit-exact column splitting keeps 16 threads busy on 1-4 cold experts/layer.
         static const bool split_cols = [] {
             const char* v = ds4_env("DS4_CPU_SPLIT_COLS");
-            return v != nullptr && std::atoi(v) != 0;
+            return v == nullptr || std::atoi(v) != 0;
         }();
         lc.split_w = split_cols ? pools[0]->size() : 0;
         static const bool flow_on =
@@ -8395,24 +8403,29 @@ struct Model::Impl {
             CpuLightJob job;
             {
                 std::unique_lock<std::mutex> lk(cl_mu);
-                cl_cv.wait(lk, [&] { return cl_stop || cl_busy; });
-                if (cl_stop && !cl_busy) return;
-                job = std::move(cl_job);
-                cl_job = {};
+                cl_cv.wait(lk, [&] { return cl_stop || !cl_q.empty(); });
+                if (cl_stop && cl_q.empty()) return;
+                job = std::move(cl_q.front());
+                cl_q.pop_front();
             }
             run_cpu_light_job(job);
             {
                 std::lock_guard<std::mutex> lk(cl_mu);
-                cl_busy = false;
-                cl_done = true;
+                if (job.c != nullptr) job.c->cl_done = true;
             }
-            cl_cv.notify_all();
+            cl_done_cv.notify_all();
         }
     }
-    bool cpu_light_send(Dev& d, Chunk& c, const Layer& L0, const std::vector<int>& cv, const std::vector<int>& b,
-                        int T, std::string& err) {
+    bool cpu_light_stage(Dev& d, Chunk& c, const Layer& L0, const std::vector<int>& cv, const std::vector<int>& b,
+                         int T, std::vector<LaneEnt>& ents, std::string& err) {
         const int D = g.dim, cap = cpu_light_cap(), R = prompt_cpu_light(), nr = T * L0.k_exp;
         cudaStream_t s = d.st;
+        // Issue kernel readahead upfront since ra_publish() skips cv experts.
+        for (const int v : cv) {
+            const int e = L0.host_list[(size_t) (v - L0.pv_n)];
+            os::advise(pk.fds[(size_t) L0.region_file[(size_t) e]], L0.region_off[(size_t) e],
+                       L0.region_bytes[(size_t) e], true);
+        }
         if (c.cl_hx == nullptr) {
             const bool ok =
                 cudaHostAlloc((void**) &c.cl_hx, (size_t) cap * D * 4, cudaHostAllocMapped | cudaHostAllocPortable) ==
@@ -8428,8 +8441,8 @@ struct Model::Impl {
                 return false;
             }
             std::fprintf(stderr, "ds4: DS4_PROMPT_CPU_LIGHT=%d: a prompt chunk's off-pool file experts of at most %d "
-                                 "rows computed on the CPU lane, not copied (up to %d rows a layer)\n",
-                         R, R, cap);
+                                 "rows computed on the CPU lane, not copied (up to %d rows a layer%s)\n",
+                         R, R, cap, prompt_cpu_resident_only() ? ", resident-only" : "");
         }
         if (nr > c.cl_lcap) {
             if (c.cl_lidx != nullptr) cudaFreeHost(c.cl_lidx);
@@ -8444,7 +8457,7 @@ struct Model::Impl {
             c.cl_lcap = nr;
         }
         std::fill(c.cl_lidx, c.cl_lidx + nr, -1);
-        std::vector<LaneEnt> ents;
+        ents.clear();
         ents.reserve(cv.size());
         int p = 0;
         for (const int v : cv) {
@@ -8468,23 +8481,24 @@ struct Model::Impl {
         CK(cudaMemcpyAsync(c.cl_dprow, c.cl_prow, (size_t) p * 4, cudaMemcpyHostToDevice, s));
         CK(cudaMemcpyAsync(c.cl_dlidx, c.cl_lidx, (size_t) nr * 4, cudaMemcpyHostToDevice, s));
         light_gather(c.cl_hx, c.x, c.row_tok, c.cl_dprow, p, D, s);
-        CK(cudaEventRecord(c.cl_g, s));
-        CK(cudaEventSynchronize(c.cl_g));
+        return true;
+    }
+    void cpu_light_kick(Chunk& c, const Layer& L0, std::vector<LaneEnt>&& ents) {
         {
             std::lock_guard<std::mutex> lk(cl_mu);
             if (!cl_thr.joinable()) cl_thr = std::thread([this] { cpu_light_loop(); });
-            cl_job.L0 = &L0;
-            cl_job.c = &c;
-            cl_job.ents = std::move(ents);
-            cl_busy = true;
-            cl_done = false;
+            c.cl_done = false;
+            CpuLightJob job;
+            job.L0 = &L0;
+            job.c = &c;
+            job.ents = std::move(ents);
+            cl_q.push_back(std::move(job));
         }
         cl_cv.notify_one();
-        return true;
     }
-    void cpu_light_wait() {
+    void cpu_light_wait(Chunk& c) {
         std::unique_lock<std::mutex> lk(cl_mu);
-        cl_cv.wait(lk, [&] { return cl_done; });
+        cl_done_cv.wait(lk, [&] { return c.cl_done; });
     }
     bool run_vram(Dev& d, Chunk& c, const Layer& L0, const Layer& l, const Layer& x, const int* b, int i0, int i1, int T,
                   std::string& err) {
@@ -22991,6 +23005,7 @@ struct Model::Impl {
         std::vector<int> cv;
         if (cpu_light_ok(L0) && S.skips(wp.k) && !S.spec(wp.k) && !xsum) {
             const int R = prompt_cpu_light(), cap = cpu_light_cap();
+            const bool res_only = prompt_cpu_resident_only();
             int crows = 0;
             for (size_t j = 0; j < L0.host_list.size(); ++j) {
                 const int v = L0.pv_n + (int) j;
@@ -23002,6 +23017,8 @@ struct Model::Impl {
                 if ((size_t) e >= L0.region_file.size() || L0.region_file[(size_t) e] < 0 ||
                     (size_t) L0.region_file[(size_t) e] >= pk.maps.size() ||
                     pk.maps[(size_t) L0.region_file[(size_t) e]].first == nullptr)
+                    continue;
+                if (res_only && !os::resident_sampled(file_part(L0, e), (size_t) L0.region_bytes[(size_t) e], 2))
                     continue;
                 if (crows + n > cap) break;
                 cv.push_back(v);
@@ -23015,16 +23032,32 @@ struct Model::Impl {
             }
         }
         const bool lt_sent = !lv.empty() && mi == 0;
-        if (lt_sent && !light_send(d, c, L0, lv, b, T, err)) return false;
         const bool cl_sent = !cv.empty() && mi == 0;
-        if (cl_sent && !cpu_light_send(d, c, L0, cv, b, T, err)) return false;
         struct ClJoin {
             Impl* self = nullptr;
+            Chunk* c = nullptr;
             bool armed = false;
             ~ClJoin() {
-                if (armed) self->cpu_light_wait();
+                if (armed && c != nullptr) self->cpu_light_wait(*c);
             }
-        } cl_join{this, cl_sent};
+        } cl_join{this, &c, false};
+        std::vector<LaneEnt> cl_ents;
+        if (cl_sent && !cpu_light_stage(d, c, L0, cv, b, T, cl_ents, err)) return false;
+        if (lt_sent) {
+            // Kick CPU worker right after the single host sync, before queueing helper kernels on CUDA2.
+            if (!light_send(d, c, L0, lv, b, T, err, [&] {
+                    if (cl_sent) {
+                        cpu_light_kick(c, L0, std::move(cl_ents));
+                        cl_join.armed = true;
+                    }
+                }))
+                return false;
+        } else if (cl_sent) {
+            CK(cudaEventRecord(c.cl_g, s));
+            CK(cudaEventSynchronize(c.cl_g));
+            cpu_light_kick(c, L0, std::move(cl_ents));
+            cl_join.armed = true;
+        }
         if (S.skips(wp.k)) {
             S.routed_layer = L0.il;
             S.routed_chunk = wp.k;
@@ -23070,7 +23103,7 @@ struct Model::Impl {
             else light_add(c.acc, c.lt_hy, c.lt_dlidx, c.pos, c.rw, T, l.k_exp, D, s);
         }
         if (cl_sent) {
-            cpu_light_wait();
+            cpu_light_wait(c);
             cl_join.armed = false;
             light_add(c.acc, c.cl_hy, c.cl_dlidx, c.pos, c.rw, T, l.k_exp, D, s);
         }
