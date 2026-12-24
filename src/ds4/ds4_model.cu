@@ -903,6 +903,11 @@ struct Chunk {
     unsigned long long* lt_wgp = nullptr;
     int *lt_wgs = nullptr, *lt_went = nullptr, *lt_wng = nullptr;
     float *lt_wh = nullptr, *lt_wu = nullptr;
+    // (DS4_PROMPT_CPU_LIGHT) off-pool file experts with few rows computed on CPU in parallel with GPU/helper
+    float *cl_hx = nullptr, *cl_hy = nullptr;
+    int *cl_prow = nullptr, *cl_lidx = nullptr, *cl_dprow = nullptr, *cl_dlidx = nullptr;
+    int cl_lcap = 0;
+    cudaEvent_t cl_g = nullptr;
     unsigned arb_seq = 0;        // the group's chunk all-reduces
     ArAux ar_aux;                // (allreduce_dma's pieces: its copies out on a stream of their own)
     // the attention's sums slab by slab beside the next slab's compute: a stream of their own (its own ArAux), and
@@ -1828,6 +1833,19 @@ struct Model::Impl {
     uint16_t* h_emb = nullptr;        // the window's embedding rows
     std::vector<float> c_xh, c_xsb, c_acc, c_xhd, c_xsd, c_accd, c_yd;
     Exl3Lane lane_x;                            // (cpu_experts' view of them, ds4_cpu_exl3.hpp)
+    // (DS4_PROMPT_CPU_LIGHT) persistent single worker running off-pool light prompt experts on CPU pools
+    struct CpuLightJob {
+        const Layer* L0 = nullptr;
+        Chunk* c = nullptr;
+        std::vector<LaneEnt> ents;
+    };
+    std::mutex cl_mu;
+    std::condition_variable cl_cv;
+    std::thread cl_thr;
+    bool cl_stop = false;
+    bool cl_busy = false;
+    bool cl_done = true;
+    CpuLightJob cl_job;
     // the state
     int64_t pos = 0;
     std::vector<int32_t> toks, ctoks;
@@ -2870,6 +2888,12 @@ struct Model::Impl {
     }
 
     ~Impl() {
+        {
+            std::lock_guard<std::mutex> lk(cl_mu);
+            cl_stop = true;
+        }
+        cl_cv.notify_all();
+        if (cl_thr.joinable()) cl_thr.join();
         if (rf_pre.joinable()) rf_pre.join();
         blas_skip.store(true);
         if (blas_th.joinable()) blas_th.join();   // (it uses the cuBLAS handles destroyed below)
@@ -2884,9 +2908,19 @@ struct Model::Impl {
         eg_io.stop();   // (its threads write into h_eg)
         for (auto& w : workers) w->stop();
         for (size_t i = 0; i < chunks.size(); ++i)
-            if (chunks[i] && chunks[i]->blas) {
-                cudaSetDevice(devs[i].id);
-                cublasDestroy(chunks[i]->blas);
+            if (chunks[i]) {
+                Chunk& ch = *chunks[i];
+                if (ch.blas || ch.cl_dprow || ch.cl_dlidx || ch.cl_g) {
+                    cudaSetDevice(devs[i].id);
+                    if (ch.blas) cublasDestroy(ch.blas);
+                    if (ch.cl_dprow) cudaFree(ch.cl_dprow);
+                    if (ch.cl_dlidx) cudaFree(ch.cl_dlidx);
+                    if (ch.cl_g) cudaEventDestroy(ch.cl_g);
+                }
+                if (ch.cl_hx) cudaFreeHost(ch.cl_hx);
+                if (ch.cl_hy) cudaFreeHost(ch.cl_hy);
+                if (ch.cl_prow) cudaFreeHost(ch.cl_prow);
+                if (ch.cl_lidx) cudaFreeHost(ch.cl_lidx);
             }
         quit.store(true);
         if (service.joinable()) service.join();
@@ -7098,6 +7132,7 @@ struct Model::Impl {
         std::vector<std::vector<int>> ra_pick;
         std::atomic<size_t> ra_routed{0};
         size_t light_n = 0, light_rows = 0;
+        size_t cpu_light_n = 0, cpu_light_rows = 0;
         size_t skipped = 0, copied = 0;
         size_t pooled = 0;   // (DS4_FLOW_HELPER: EXL3 experts staged out of the helper's pool)
         // (DS4_FLOW_STATS) the copied experts by how many of the chunk's rows (token picks) each serves: 1, 2, 3-4,
@@ -8270,6 +8305,186 @@ struct Model::Impl {
         ok = cudaSetDevice(d.id) == cudaSuccess && ok;
         if (!ok) err = "DS4_PROMPT_LIGHT: the helper's launches failed (layer " + std::to_string(L0.il) + ")";
         return ok;
+    }
+    // DS4_PROMPT_CPU_LIGHT=<R> (opt-in, 0/unset: off): a prompt chunk's off-pool file experts that at most R of its
+    // rows pick are computed on the CPU lane in parallel with the GPUs and the helper instead of copied over PCIe.
+    // DS4_PROMPT_CPU_LIGHT_CAP: the rows a layer may send (default 1024).
+    static int prompt_cpu_light() {
+        static const int r = [] {
+            const char* v = ds4_env("DS4_PROMPT_CPU_LIGHT");
+            return v != nullptr ? std::max(0, std::min(64, std::atoi(v))) : 0;
+        }();
+        return r;
+    }
+    static int cpu_light_cap() {
+        static const int n = [] {
+            const char* v = ds4_env("DS4_PROMPT_CPU_LIGHT_CAP");
+            return v != nullptr ? std::max(64, std::atoi(v)) : 1024;
+        }();
+        return n;
+    }
+    bool cpu_light_ok(const Layer& L0) const {
+        return prompt_cpu_light() > 0 && file_experts && NH == 1 && L0.lay.fmt != gg::kFmtMXFP4 &&
+               L0.n_cls == 1 && !L0.packed_host && !pools.empty() && pools[0] != nullptr && !c_yd.empty();
+    }
+    void run_cpu_light_job(const CpuLightJob& job) {
+        if (job.L0 == nullptr || job.c == nullptr || job.ents.empty()) return;
+        const int E = g.dim, FF = g.ff;
+        Exl3Lane& lc = lane_x;
+        lc.E = E;
+        lc.FF = FF;
+        lc.NH = 1;
+        lc.ff_stride = FF;
+        lc.ff_off[0] = 0;
+        lc.ff_n[0] = FF;
+        lc.slots = kSlots;
+        lc.lim = g.lim;
+        lc.xh = c_xh.data();
+        lc.xsb = c_xsb.data();
+        lc.acc = c_acc.data();
+        lc.xhd = c_xhd.data();
+        lc.xsd = c_xsd.data();
+        lc.accd = c_accd.data();
+        lc.yd = c_yd.data();
+        if (!lc.cnt) lc.alloc_counters(kMaxNH);
+        static const bool split_cols = [] {
+            const char* v = ds4_env("DS4_CPU_SPLIT_COLS");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        lc.split_w = split_cols ? pools[0]->size() : 0;
+        static const bool flow_on =
+            std::getenv("DS4_CPU_FLOW") == nullptr || std::atoi(std::getenv("DS4_CPU_FLOW")) != 0;
+        // Must use file_part() rather than L0.hh[e][0]: lent VRAM experts leave hh[e][0] null while pk.maps covers all.
+        auto part = [&](int e, int /*X*/, int r) {
+            const uint8_t* b = file_part(*job.L0, e);
+            const auto& h = job.L0->hls[0];
+            kc::Exl3Part p;
+            p.trellis = (const uint32_t*) (b + h.trellis[r]);
+            p.suh = (const uint16_t*) (b + h.suh[r]);
+            p.svh = (const uint16_t*) (b + h.svh[r]);
+            p.k = h.k[r];
+            p.n = h.n[r];
+            p.k2 = job.L0->lay.k2[r];
+            return p;
+        };
+        auto nodes = [&](int n, const std::function<void(int)>* f, int ph) { run_nodes(n, f, ph); };
+        auto no_phase = [&](int) {};
+        std::vector<LaneEnt> batch;
+        batch.reserve(kSlots);
+        size_t idx = 0;
+        while (idx < job.ents.size()) {
+            batch.clear();
+            int used = 0;
+            while (idx < job.ents.size() && used + job.ents[idx].n <= kSlots) {
+                LaneEnt en = job.ents[idx++];
+                en.slot0 = used;
+                used += en.n;
+                batch.push_back(en);
+            }
+            if (batch.empty()) break;
+            exl3_experts(lc, job.c->cl_hx, (size_t) E, batch.data(), (int) batch.size(), part, nodes, no_phase,
+                         flow_on);
+            for (const LaneEnt& en : batch)
+                for (int i = 0; i < en.n; ++i)
+                    std::memcpy(job.c->cl_hy + (size_t) en.tok[i] * (size_t) E,
+                                c_yd.data() + (size_t) (en.slot0 + i) * (size_t) E, (size_t) E * sizeof(float));
+        }
+    }
+    void cpu_light_loop() {
+        for (;;) {
+            CpuLightJob job;
+            {
+                std::unique_lock<std::mutex> lk(cl_mu);
+                cl_cv.wait(lk, [&] { return cl_stop || cl_busy; });
+                if (cl_stop && !cl_busy) return;
+                job = std::move(cl_job);
+                cl_job = {};
+            }
+            run_cpu_light_job(job);
+            {
+                std::lock_guard<std::mutex> lk(cl_mu);
+                cl_busy = false;
+                cl_done = true;
+            }
+            cl_cv.notify_all();
+        }
+    }
+    bool cpu_light_send(Dev& d, Chunk& c, const Layer& L0, const std::vector<int>& cv, const std::vector<int>& b,
+                        int T, std::string& err) {
+        const int D = g.dim, cap = cpu_light_cap(), R = prompt_cpu_light(), nr = T * L0.k_exp;
+        cudaStream_t s = d.st;
+        if (c.cl_hx == nullptr) {
+            const bool ok =
+                cudaHostAlloc((void**) &c.cl_hx, (size_t) cap * D * 4, cudaHostAllocMapped | cudaHostAllocPortable) ==
+                    cudaSuccess &&
+                cudaHostAlloc((void**) &c.cl_hy, (size_t) cap * D * 4, cudaHostAllocMapped | cudaHostAllocPortable) ==
+                    cudaSuccess &&
+                cudaHostAlloc((void**) &c.cl_prow, (size_t) cap * 4, cudaHostAllocDefault) == cudaSuccess &&
+                cudaMalloc((void**) &c.cl_dprow, (size_t) cap * 4) == cudaSuccess &&
+                cudaEventCreateWithFlags(&c.cl_g, cudaEventDisableTiming) == cudaSuccess;
+            if (!ok) {
+                err = "DS4_PROMPT_CPU_LIGHT: its buffers (" + std::to_string((size_t) cap * D * 8 >> 20) +
+                      " MB pinned) failed";
+                return false;
+            }
+            std::fprintf(stderr, "ds4: DS4_PROMPT_CPU_LIGHT=%d: a prompt chunk's off-pool file experts of at most %d "
+                                 "rows computed on the CPU lane, not copied (up to %d rows a layer)\n",
+                         R, R, cap);
+        }
+        if (nr > c.cl_lcap) {
+            if (c.cl_lidx != nullptr) cudaFreeHost(c.cl_lidx);
+            if (c.cl_dlidx != nullptr) cudaFree(c.cl_dlidx);
+            c.cl_lidx = nullptr;
+            c.cl_dlidx = nullptr;
+            if (cudaHostAlloc((void**) &c.cl_lidx, (size_t) nr * 4, cudaHostAllocDefault) != cudaSuccess ||
+                cudaMalloc((void**) &c.cl_dlidx, (size_t) nr * 4) != cudaSuccess) {
+                err = "DS4_PROMPT_CPU_LIGHT: its row map failed";
+                return false;
+            }
+            c.cl_lcap = nr;
+        }
+        std::fill(c.cl_lidx, c.cl_lidx + nr, -1);
+        std::vector<LaneEnt> ents;
+        ents.reserve(cv.size());
+        int p = 0;
+        for (const int v : cv) {
+            const int e = L0.host_list[(size_t) (v - L0.pv_n)];
+            const int r0 = b[(size_t) v], r1 = b[(size_t) v + 1];
+            int r = r0;
+            while (r < r1) {
+                LaneEnt en;
+                en.e = e;
+                en.n = 0;
+                en.slot0 = 0;
+                while (r < r1 && en.n < kc::kExl3CpuMaxN) {
+                    c.cl_prow[p] = r;
+                    c.cl_lidx[r] = p;
+                    en.tok[en.n++] = p++;
+                    ++r;
+                }
+                ents.push_back(en);
+            }
+        }
+        CK(cudaMemcpyAsync(c.cl_dprow, c.cl_prow, (size_t) p * 4, cudaMemcpyHostToDevice, s));
+        CK(cudaMemcpyAsync(c.cl_dlidx, c.cl_lidx, (size_t) nr * 4, cudaMemcpyHostToDevice, s));
+        light_gather(c.cl_hx, c.x, c.row_tok, c.cl_dprow, p, D, s);
+        CK(cudaEventRecord(c.cl_g, s));
+        CK(cudaEventSynchronize(c.cl_g));
+        {
+            std::lock_guard<std::mutex> lk(cl_mu);
+            if (!cl_thr.joinable()) cl_thr = std::thread([this] { cpu_light_loop(); });
+            cl_job.L0 = &L0;
+            cl_job.c = &c;
+            cl_job.ents = std::move(ents);
+            cl_busy = true;
+            cl_done = false;
+        }
+        cl_cv.notify_one();
+        return true;
+    }
+    void cpu_light_wait() {
+        std::unique_lock<std::mutex> lk(cl_mu);
+        cl_cv.wait(lk, [&] { return cl_done; });
     }
     bool run_vram(Dev& d, Chunk& c, const Layer& L0, const Layer& l, const Layer& x, const int* b, int i0, int i1, int T,
                   std::string& err) {
@@ -22772,8 +22987,44 @@ struct Model::Impl {
                 S.light_rows += (size_t) rows;
             }
         }
+        // (DS4_PROMPT_CPU_LIGHT=R) off-pool file experts with at most R rows computed on the CPU lane in parallel
+        std::vector<int> cv;
+        if (cpu_light_ok(L0) && S.skips(wp.k) && !S.spec(wp.k) && !xsum) {
+            const int R = prompt_cpu_light(), cap = cpu_light_cap();
+            int crows = 0;
+            for (size_t j = 0; j < L0.host_list.size(); ++j) {
+                const int v = L0.pv_n + (int) j;
+                if (!lmask.empty() && lmask[(size_t) v]) continue;
+                const int n = b[(size_t) v + 1] - b[(size_t) v];
+                const int e = L0.host_list[j];
+                if (n <= 0 || n > R || x3_pool(L0, e) != nullptr) continue;
+                if (e < (int) L0.esplit.size() && L0.esplit[(size_t) e]) continue;
+                if ((size_t) e >= L0.region_file.size() || L0.region_file[(size_t) e] < 0 ||
+                    (size_t) L0.region_file[(size_t) e] >= pk.maps.size() ||
+                    pk.maps[(size_t) L0.region_file[(size_t) e]].first == nullptr)
+                    continue;
+                if (crows + n > cap) break;
+                cv.push_back(v);
+                crows += n;
+            }
+            if (!cv.empty()) {
+                if (lmask.empty()) lmask.assign((size_t) n_vs, 0);
+                for (const int v : cv) lmask[(size_t) v] = 1;
+                S.cpu_light_n += cv.size();
+                S.cpu_light_rows += (size_t) crows;
+            }
+        }
         const bool lt_sent = !lv.empty() && mi == 0;
         if (lt_sent && !light_send(d, c, L0, lv, b, T, err)) return false;
+        const bool cl_sent = !cv.empty() && mi == 0;
+        if (cl_sent && !cpu_light_send(d, c, L0, cv, b, T, err)) return false;
+        struct ClJoin {
+            Impl* self = nullptr;
+            bool armed = false;
+            ~ClJoin() {
+                if (armed) self->cpu_light_wait();
+            }
+        } cl_join{this, cl_sent};
         if (S.skips(wp.k)) {
             S.routed_layer = L0.il;
             S.routed_chunk = wp.k;
@@ -22817,6 +23068,11 @@ struct Model::Impl {
             }
             if (c.lt_f16) light_add16(c.acc, c.lt_hy16, c.lt_dlidx, c.pos, c.rw, T, l.k_exp, D, s);
             else light_add(c.acc, c.lt_hy, c.lt_dlidx, c.pos, c.rw, T, l.k_exp, D, s);
+        }
+        if (cl_sent) {
+            cpu_light_wait();
+            cl_join.armed = false;
+            light_add(c.acc, c.cl_hy, c.cl_dlidx, c.pos, c.rw, T, l.k_exp, D, s);
         }
         if (hp_ran && !hp_join(*stage, d, c, T, err)) return false;
         if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s);
@@ -23633,6 +23889,10 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4 prompt batches, CUDA%d: %zu light experts (%zu rows) computed on the helper, not "
                                  "copied (DS4_PROMPT_LIGHT=%d)\n",
                          devs[(size_t) di].id, S.light_n, S.light_rows, prompt_light());
+        if (!c.flow && S.cpu_light_n > 0)
+            std::fprintf(stderr, "ds4 prompt batches, CUDA%d: %zu light experts (%zu rows) computed on the CPU, not "
+                                 "copied (DS4_PROMPT_CPU_LIGHT=%d)\n",
+                         devs[(size_t) di].id, S.cpu_light_n, S.cpu_light_rows, prompt_cpu_light());
         if (!c.flow && S.copied > 0 && std::getenv("DS4_FLOW_STATS") != nullptr)
             std::fprintf(stderr, "ds4 prompt batches, CUDA%d: copied experts by rows each: 1:%zu 2:%zu 3-4:%zu 5-8:%zu "
                                  "9-16:%zu 17-32:%zu 33-64:%zu 65+:%zu\n",
