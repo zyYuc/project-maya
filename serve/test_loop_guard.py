@@ -150,6 +150,46 @@ class Detection(unittest.TestCase):
         self.assertGreaterEqual(firsts[0] + 1, 3 * len(block))
 
 
+class PeriodLimit(unittest.TestCase):
+    def test_legacy_limit_and_long_reasoning_loops(self):
+        with mock.patch.dict(os.environ, {"MAYA_LOOP_P_MAX": "2048"}):
+            short = LG.LoopDetector()
+            self.assertEqual(LG.LoopDetector(p_max=512).p_max, 512)
+            legacy = LG.LoopDetector()
+            self.assertTrue(any(legacy.push(t, True) for t in list(range(2048)) * 4))
+        self.assertEqual(short.p_max, 2048)
+        self.assertFalse(any(short.push(t, True) for t in list(range(2177)) * 5))
+        with mock.patch.dict(os.environ, {"MAYA_LOOP_P_MAX": "4096"}):
+            for period in (1621, 2048, 2177, 2473, 2555, 2853, 4096):
+                det = LG.LoopDetector()
+                ids = list(range(period)) * 4
+                self.assertFalse(any(det.push(t, True) for t in ids[:-1]))
+                self.assertEqual(det.push(ids[-1], True).period, period)
+
+        over = LG.LoopDetector(p_max=4096)
+        self.assertFalse(any(over.push(t, True) for t in list(range(4097)) * 5))
+
+    def test_server_config_applies_after_import(self):
+        from serve.server import apply_server_env
+        with mock.patch.dict(os.environ):
+            apply_server_env({"env": {"MAYA_LOOP_P_MAX": "2345"}})
+            self.assertEqual(LG.LoopGuard().det.p_max, 2345)
+
+    def test_similar_blocks_with_distinct_markers(self):
+        det = LG.LoopDetector(p_max=4096)
+        for i in range(6):
+            self.assertFalse(any(det.push(t, True) for t in [5000 + i] + list(range(2500))))
+
+    def test_default_and_invalid_values(self):
+        self.assertEqual(LG.P_MAX, 4096)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("MAYA_LOOP_P_MAX", None)
+            self.assertEqual(LG.LoopGuard().det.p_max, 4096)
+        for value in ("", "0", "-1", "7", "65537", "invalid"):
+            with mock.patch.dict(os.environ, {"MAYA_LOOP_P_MAX": value}):
+                self.assertEqual(LG.LoopGuard().det.p_max, 4096)
+
+
 class Policy(unittest.TestCase):
     def loop_ids(self, n=12):
         return list(range(100, 100 + 20)) * n
@@ -532,6 +572,60 @@ class Server(unittest.TestCase):
         self.assertEqual(svc.loop_guard_counts, {"detected": 2, "penalised": 1, "thinking_closed": 0, "stopped": 1,
                                                  "tool_repeats": 0, "tool_blocked": 0, "collapsed": 0, "kept_going": 0})
 
+    def test_natural_close_restarts_with_user_sampling(self):
+        tok = Tok()
+        end = tok.encode("</think>", parse_special=True)[0]
+        answer = "x = [0, 0, 1, 0, 1]"
+        eng = LoopingEngine(tok, HEAD, BLOCK, escape="ok</think>" + answer, answer=answer, think_end=end)
+        requested = {"temperature": 0, "seed": 1214, "repetition_penalty": 1.0, "penalty_last_n": 24}
+        _, content, done, _ = run(self.service(eng), thinking=True, sampling=requested)
+        self.assertEqual((content.strip(), done["finish"]), (answer, "stop"))
+        self.assertEqual(len(eng.calls), 3)
+        first, penalty, final = eng.calls
+        self.assertEqual(penalty[2]["repetition_penalty"], LG.LOOP_PENALTY)
+        self.assertEqual(final[0], penalty[0] + tok.encode("ok") + [end])
+        self.assertEqual(final[2], requested)
+        self.assertEqual(final[0][-1], end)
+        self.assertEqual(final[1], first[1] - len(final[0]) + len(first[0]))
+
+    def test_cancel_while_draining_at_think_end_does_not_restart(self):
+        drained = []
+
+        class Cancelling(LoopingEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                try:
+                    yield from super().generate(ids, max_new, sampling, cancel, embeddings)
+                finally:
+                    drained.append(len(self.calls))
+                    if len(self.calls) == 2:
+                        cancel.set()
+
+        tok = Tok()
+        end = tok.encode("</think>", parse_special=True)[0]
+        eng = Cancelling(tok, HEAD, BLOCK, escape="ok</think>discard", answer="wrong", think_end=end)
+        _, content, _, _ = run(self.service(eng), thinking=True)
+        self.assertEqual(drained, [1, 2])
+        self.assertEqual(content, "")
+
+    def test_a_storm_flushed_at_think_end_cannot_penalise_the_answer(self):
+        guard = LG.ToolSafeGuard(7, True, piece=lambda t: "example " if t != 6 else "example", storms=True)
+        for _ in range(LG.STORM_REPS - 1):
+            self.assertIsNone(guard.push(5))
+        self.assertIsNone(guard.push(6))
+        act = guard.push(7)
+        self.assertTrue(act.storm)
+        guard.resume([5] * (LG.STORM_REPS - 1) + [6, 7], act)
+        self.assertEqual(guard.sampling(None, 10, 50), (None, 50))
+
+    def test_soft_close_preserves_stronger_user_penalty_and_answer_guard(self):
+        guard = LG.LoopGuard(7, True)
+        guard.until = 400
+        guard.window = 512
+        guard.thinking_closed([7])
+        base = {"repetition_penalty": 1.25, "penalty_last_n": 32}
+        self.assertEqual(guard.sampling(base, 1, 500), (base, 500))
+        self.assertTrue(any(guard.push(i) for i in list(range(30, 70)) * 4))
+
     def test_a_third_loop_in_the_thinking_closes_it(self):
         tok = Tok()
         think_end = tok.encode("</think>", parse_special=True)[0]
@@ -546,6 +640,7 @@ class Server(unittest.TestCase):
         self.assertEqual(len(eng.calls), 4)                         # two penalties first, then the close
         self.assertEqual(eng.calls[3][0][-1], think_end)           # the thinking closed by its own token
         self.assertEqual(eng.calls[3][0].count(think_end), 1)
+        self.assertNotIn("repetition_penalty", eng.calls[3][2])
         self.assertEqual(svc.loop_guard_counts, {"detected": 3, "penalised": 2, "thinking_closed": 1, "stopped": 0,
                                                  "tool_repeats": 0, "tool_blocked": 0, "collapsed": 0, "kept_going": 0})
 
