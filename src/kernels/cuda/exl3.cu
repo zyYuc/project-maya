@@ -474,10 +474,8 @@ __device__ __forceinline__ void chunk_load(const XinHalf& x, const uint16_t* __r
 }
 struct XinPreRot { const uint16_t* h = nullptr; };   // (pre-rotated FP16 rows: skip suh mul and had128 in block_gemm_w)
 __device__ __forceinline__ uint2 prerot_load_u2(const XinPreRot& x, int k0, int lane) {
-    const uint16_t* p = x.h + k0 + lane * 4;
-    if (((uintptr_t) p & 7u) == 0u) return *reinterpret_cast<const uint2*>(p);
-    return make_uint2((uint32_t) p[0] | ((uint32_t) p[1] << 16),
-                      (uint32_t) p[2] | ((uint32_t) p[3] << 16));
+    // Caller (can_prerot_down) guarantees h is 8-byte aligned and (ldh & 3) == 0.
+    return *reinterpret_cast<const uint2*>(x.h + k0 + lane * 4);
 }
 // (decode DS4_EXL3_WIN_PREROT): each 128-float slot stores its pre-rotated FP16 chunk in the first 256 bytes.
 struct XinPreRotSlot { const float* h = nullptr; };
@@ -1301,11 +1299,15 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_gate_up_kernel(const KMoe a) {
         if (warp == 0) {
             const int lane = threadIdx.x & 31;
             const int c0 = lane * 4;
-            float v[4];
-#pragma unroll
-            for (int i = 0; i < 4; ++i)
-                v[i] = swiglu(*(volatile const float*) &a.h[row + c0 + i],
-                              *(volatile const float*) &a.u[row + c0 + i], a.limit);
+            asm volatile("" ::: "memory");
+            const float4 hg = *reinterpret_cast<const float4*>(a.h + row + c0);
+            const float4 hu = *reinterpret_cast<const float4*>(a.u + row + c0);
+            float v[4] = {
+                swiglu(hg.x, hu.x, a.limit),
+                swiglu(hg.y, hu.y, a.limit),
+                swiglu(hg.z, hu.z, a.limit),
+                swiglu(hg.w, hu.w, a.limit),
+            };
             slot_prerot_store4(a.h + row, (const uint16_t*) (blob + a.suh[2]) + g * kCols, lane, v);
         }
         return;
@@ -1460,13 +1462,17 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_kernel(const KWin a) {
         const int lane = threadIdx.x & 31;
         const int c0 = lane * 4;
         const uint16_t* suh2 = (const uint16_t*) (blob + a.suh[2]) + g * kCols;
+        asm volatile("" ::: "memory");
         for (int m = m0 + warp; m < m1; m += kWarps) {
             const size_t row = (size_t) a.grp_ent[m] * a.n_ff + g * kCols;
-            float v[4];
-#pragma unroll
-            for (int i = 0; i < 4; ++i)
-                v[i] = swiglu(*(volatile const float*) &a.h[row + c0 + i],
-                              *(volatile const float*) &a.u[row + c0 + i], a.limit);
+            const float4 hg = *reinterpret_cast<const float4*>(a.h + row + c0);
+            const float4 hu = *reinterpret_cast<const float4*>(a.u + row + c0);
+            float v[4] = {
+                swiglu(hg.x, hu.x, a.limit),
+                swiglu(hg.y, hu.y, a.limit),
+                swiglu(hg.z, hu.z, a.limit),
+                swiglu(hg.w, hu.w, a.limit),
+            };
             slot_prerot_store4(a.h + row, suh2, lane, v);
         }
         return;
@@ -2725,7 +2731,8 @@ __global__ void __launch_bounds__(kThreads) hip_set_kernel(SetArgs a, const floa
     const int row = start - a.row0 + (int) blockIdx.x * kTok;
     const int nc = min(kTok, end - start - (int) blockIdx.x * kTok);
     if (nc <= 0) return;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr != nullptr ? (const uint8_t*) (uintptr_t) a.eptr[e]
+                                            : (a.wbase + (size_t) e * a.stride);
     if constexpr (gate_up) {
         Xin in;
         if (warp < nc) in.f = x + (size_t) idx[row + warp] * ldx;
@@ -2866,7 +2873,8 @@ __global__ void __launch_bounds__(kThreads) hip_scalar_set_kernel(SetArgs a, con
     const int row = start - a.row0 + (int) blockIdx.x * NR;
     const int nc = min(NR, end - start - (int) blockIdx.x * NR);
     if (nc <= 0) return;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr != nullptr ? (const uint8_t*) (uintptr_t) a.eptr[e]
+                                            : (a.wbase + (size_t) e * a.stride);
     if constexpr (gate_up) {
         Xin in[(NR + 7) / 8];
         for (int j = 0; j < (NR + 7) / 8; ++j)
@@ -3405,17 +3413,17 @@ __device__ __forceinline__ void set_rows_w(const SetArgs& a, Gemm&& gemm, const 
                                            int ldh, float* y, int ldy, int row, int nc, int g, float* gate,
                                            const uint16_t* suh2 = nullptr) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    auto load_suh4 = [&](float (&sd)[4]) {
-        const uint16_t* p = suh2 + g * kCols + lane * 4;
+    auto load_vec4 = [&](const uint16_t* base, float (&out)[4]) {
+        const uint16_t* p = base + g * kCols + lane * 4;
         if (((uintptr_t) p & 7u) == 0u) {
             const uint2 u = *reinterpret_cast<const uint2*>(p);
             const __half2* h2 = reinterpret_cast<const __half2*>(&u);
             const float2 f0 = __half22float2(h2[0]);
             const float2 f1 = __half22float2(h2[1]);
-            sd[0] = f0.x; sd[1] = f0.y; sd[2] = f1.x; sd[3] = f1.y;
+            out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
         } else {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) sd[i] = h2f(p[i]);
+            for (int i = 0; i < 4; ++i) out[i] = h2f(p[i]);
         }
     };
     auto store_h4 = [&](int rr, float (&outv)[4], const float (&sd)[4]) {
@@ -3424,14 +3432,13 @@ __device__ __forceinline__ void set_rows_w(const SetArgs& a, Gemm&& gemm, const 
 #pragma unroll
             for (int i = 0; i < 4; ++i) outv[i] *= sd[i];
             had128(outv, lane);
-            if (((uintptr_t) dst & 7u) == 0u) {
-                uint2 u;
-                __half2* h2 = reinterpret_cast<__half2*>(&u);
-                h2[0] = __floats2half2_rn(outv[0], outv[1]);
-                h2[1] = __floats2half2_rn(outv[2], outv[3]);
-                *reinterpret_cast<uint2*>(dst) = u;
-                return;
-            }
+            // Caller (can_prerot_down) guarantees h is 8-byte aligned and (ldh & 3) == 0.
+            uint2 u;
+            __half2* h2 = reinterpret_cast<__half2*>(&u);
+            h2[0] = __floats2half2_rn(outv[0], outv[1]);
+            h2[1] = __floats2half2_rn(outv[2], outv[3]);
+            *reinterpret_cast<uint2*>(dst) = u;
+            return;
         }
 #pragma unroll
         for (int i = 0; i < 4; ++i) dst[i] = __half_as_ushort(__float2half_rn(outv[i]));
@@ -3453,7 +3460,9 @@ __device__ __forceinline__ void set_rows_w(const SetArgs& a, Gemm&& gemm, const 
         __syncthreads();
         o = gemm(1, in);
         float sd[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if constexpr (PreRot) load_suh4(sd);
+        float s1[4];
+        load_vec4(svh1, s1);
+        if constexpr (PreRot) load_vec4(suh2, sd);
 #pragma unroll
         for (int j = 0; j < NR / kWarps; ++j) {
             const int rr = warp + kWarps * j;
@@ -3461,11 +3470,7 @@ __device__ __forceinline__ void set_rows_w(const SetArgs& a, Gemm&& gemm, const 
             float v[4], outv[4];
             for (int i = 0; i < 4; ++i) v[i] = o[rr * kCols + lane * 4 + i];
             had128(v, lane);
-            for (int i = 0; i < 4; ++i) {
-                const int cc = lane * 4 + i;
-                const float up = v[i] * h2f(svh1[g * kCols + cc]);
-                outv[i] = swiglu(gr[j][i], up, a.limit);
-            }
+            for (int i = 0; i < 4; ++i) outv[i] = swiglu(gr[j][i], v[i] * s1[i], a.limit);
             store_h4(rr, outv, sd);
         }
     } else if constexpr (gate_up) {
@@ -3482,15 +3487,16 @@ __device__ __forceinline__ void set_rows_w(const SetArgs& a, Gemm&& gemm, const 
         __syncthreads();
         o = gemm(1, in);
         float sd[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if constexpr (PreRot) load_suh4(sd);
+        float s1[4];
+        load_vec4(svh1, s1);
+        if constexpr (PreRot) load_vec4(suh2, sd);
         for (int rr = warp; rr < nc; rr += kWarps) {
             float v[4], outv[4];
             for (int i = 0; i < 4; ++i) v[i] = o[rr * kCols + lane * 4 + i];
             had128(v, lane);
             for (int i = 0; i < 4; ++i) {
                 const int cc = lane * 4 + i;
-                const float up = v[i] * h2f(svh1[g * kCols + cc]);
-                outv[i] = swiglu(gate[rr * kCols + cc], up, a.limit);
+                outv[i] = swiglu(gate[rr * kCols + cc], v[i] * s1[i], a.limit);
             }
             store_h4(rr, outv, sd);
         }
@@ -3533,7 +3539,8 @@ __device__ __forceinline__ void wmma_set_body(const SetArgs& a, const float* x, 
     const int row = start - a.row0 + (int) blockIdx.x * NR;
     const int nc = min(NR, end - start - (int) blockIdx.x * NR);
     if (nc <= 0) return;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr != nullptr ? (const uint8_t*) (uintptr_t) a.eptr[e]
+                                            : (a.wbase + (size_t) e * a.stride);
     auto gemm = [&](int r, const auto& in) -> const float* {
         const int ld = r < 2 ? a.n_ff / 16 : a.n_embd / 16, k1 = r < 2 ? a.n_embd : a.n_ff;
         block_gemm_w<K2, cb, K2, NR, Perm, Shaped>((const uint32_t*) (blob + a.lay.trellis[r]), ld, g * 8, 0, k1, in,
@@ -4154,14 +4161,15 @@ static bool hip_win_prerot_on(int k2_gu, int k2_dn, int cb) {
         const char* v = std::getenv("DS4_EXL3_WIN_PREROT");
         return v != nullptr && std::atoi(v) != 0;
     }();
-    return on && !sep_sums() && cb == 2 && (k2_gu == 5 || k2_gu == 6) && (k2_dn == 5 || k2_dn == 6);
+    return on && !sep_sums() && cb == 2 && (k2_gu == 4 || k2_gu == 5 || k2_gu == 6) &&
+           (k2_dn == 4 || k2_dn == 5 || k2_dn == 6);
 #endif
 }
 #endif
 template <int K2, int cb> struct RunWin {
     static void run(const KWin& a, int groups, cudaStream_t s) {
 #if defined(MAYA_USE_HIP) && !defined(EXL3_SEP_DEV)
-        const bool pr = (cb == 2 && (K2 == 5 || K2 == 6)) && a.gS < 0;   // internal tag: negative gS = -gS with PreRot
+        const bool pr = (cb == 2 && (K2 == 4 || K2 == 5 || K2 == 6)) && a.gS < 0;   // internal tag: negative gS = -gS with PreRot
         KWin w = a;
         const bool use_pr = pr;
         if (w.gS < 0) w.gS = -w.gS;
@@ -4179,6 +4187,8 @@ template <int K2, int cb> struct RunWin {
                 else win_gu_red_swiglu_kernel<false><<<rg, kCols, 0, s>>>(w);
                 return;
             }
+        }
+        if constexpr (cb == 2 && (K2 == 4 || K2 == 5 || K2 == 6)) {
             if (use_pr) {
                 win_tok<K2, cb>(w.tok_rows, [&](auto tk) {
                     const dim3 grid((unsigned) (w.n_ff / kCols), 2u, (unsigned) groups);
@@ -4212,8 +4222,8 @@ template <int K2, int cb> struct RunWin {
 template <int K2, int cb> struct RunWinDown {
     static void run(const KWin& a, int groups, cudaStream_t s) {
 #if defined(MAYA_USE_HIP) && !defined(EXL3_SEP_DEV)
-        const bool use_pr = (cb == 2 && (K2 == 5 || K2 == 6)) && a.gS < 0;
-        if constexpr (cb == 2 && (K2 == 5 || K2 == 6)) {
+        const bool use_pr = (cb == 2 && (K2 == 4 || K2 == 5 || K2 == 6)) && a.gS < 0;
+        if constexpr (cb == 2 && (K2 == 4 || K2 == 5 || K2 == 6)) {
             if (use_pr) {
                 KWin w = a;
                 w.gS = -w.gS;
@@ -4244,7 +4254,7 @@ template <int K2, int cb> struct RunWinDown {
 template <int K2, int cb> struct RunGU {
     static void run(const KMoe& a, cudaStream_t s) {
 #if defined(MAYA_USE_HIP) && !defined(EXL3_SEP_DEV)
-        const bool use_pr = (cb == 2 && (K2 == 5 || K2 == 6)) && a.gS < 0;
+        const bool use_pr = (cb == 2 && (K2 == 4 || K2 == 5 || K2 == 6)) && a.gS < 0;
         KMoe m = a;
         if (m.gS < 0) m.gS = -m.gS;
         if constexpr (cb == 2 && (K2 == 5 || K2 == 6)) {
@@ -4256,6 +4266,8 @@ template <int K2, int cb> struct RunGU {
                 else moe_gu_red_swiglu_kernel<false><<<rg, kCols, 0, s>>>(m);
                 return;
             }
+        }
+        if constexpr (cb == 2 && (K2 == 4 || K2 == 5 || K2 == 6)) {
             if (use_pr) {
                 moe_gate_up_kernel<K2, cb, true><<<dim3((unsigned) (m.n_ff / kCols), (unsigned) m.k, 2u), kThreads, 0, s>>>(m);
                 return;
@@ -4270,8 +4282,8 @@ template <int K2, int cb> struct RunGU {
 template <int K2, int cb> struct RunDown {
     static void run(const KMoe& a, cudaStream_t s) {
 #if defined(MAYA_USE_HIP) && !defined(EXL3_SEP_DEV)
-        const bool use_pr = (cb == 2 && (K2 == 5 || K2 == 6)) && a.gS < 0;
-        if constexpr (cb == 2 && (K2 == 5 || K2 == 6)) {
+        const bool use_pr = (cb == 2 && (K2 == 4 || K2 == 5 || K2 == 6)) && a.gS < 0;
+        if constexpr (cb == 2 && (K2 == 4 || K2 == 5 || K2 == 6)) {
             if (use_pr) {
                 KMoe m = a;
                 m.gS = -m.gS;

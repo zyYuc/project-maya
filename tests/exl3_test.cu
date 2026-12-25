@@ -3771,6 +3771,49 @@ void bench_set_opt() {
                             sh.tag, NE, RE, rows, ar.name, gu_med, dn_med, tot_med, spd, rel_l2,
                             rms > 0 ? max_abs / rms : 0.0, ok ? "ok" : "FAIL");
             }
+            // Verify SetArgs::eptr non-contiguous pointer batching matches contiguous wbase (bit-exact)
+            {
+                std::vector<unsigned long long> eptrs((size_t) NE);
+                for (int e = 0; e < NE; ++e) eptrs[(size_t) e] = (unsigned long long) (d_blob + (size_t) e * stride);
+                unsigned long long* d_eptr = dev_copy(eptrs);
+                ex::SetArgs sa;
+                sa.wbase = nullptr;
+                sa.stride = 0;
+                sa.eptr = d_eptr;
+                sa.lay = lay;
+                sa.n_exp = NE;
+                sa.bounds = d_bounds;
+                sa.row0 = 0;
+                sa.max_rows = RE;
+                sa.n_embd = E;
+                sa.n_ff = F;
+                sa.limit = kLimit;
+                sa.pre_rot_down = true;
+                sa.acc_tok = nullptr;
+                sa.acc_w = nullptr;
+                CK(cudaMemsetAsync(d_y, 0, (size_t) rows * E * 4, 0));
+                ex::set_gate_up(sa, d_x, E, d_rtok, d_h, F, 0);
+                ex::set_down(sa, d_h, F, d_y, E, 0);
+                CK(cudaDeviceSynchronize());
+                const std::vector<float> got_ep = host_copy(d_y, (size_t) rows * E);
+                sa.wbase = d_blob;
+                sa.stride = stride;
+                sa.eptr = nullptr;
+                CK(cudaMemsetAsync(d_y, 0, (size_t) rows * E * 4, 0));
+                ex::set_gate_up(sa, d_x, E, d_rtok, d_h, F, 0);
+                ex::set_down(sa, d_h, F, d_y, E, 0);
+                CK(cudaDeviceSynchronize());
+                const std::vector<float> ref_ep = host_copy(d_y, (size_t) rows * E);
+                double ma = 0.0, rl = 0.0, rm = 0.0;
+                bool fi = true;
+                bench_err_metrics(got_ep, ref_ep, ma, rl, rm, fi);
+                if (!fi || rl > 0.0) {
+                    std::printf("  FAIL eptr parity on %s nexp=%d r/e=%d: rel_l2=%.2e max_abs=%.2e\n", sh.tag, NE, RE,
+                                rl, ma);
+                    ++g_fail;
+                }
+                cudaFree(d_eptr);
+            }
             cudaFree(d_bounds);
             cudaFree(d_rtok);
             cudaFree(d_rw);

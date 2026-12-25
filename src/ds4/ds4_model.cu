@@ -901,6 +901,7 @@ struct Chunk {
     // (DS4_LIGHT_WIN) the window launch's groups (pinned, mapped: blob addresses, bounds, rows, the count) and on the
     // helper its F32 gate / up values, a row each
     unsigned long long* lt_wgp = nullptr;
+    unsigned long long* lt_bep = nullptr;   // (DS4_LIGHT_BATCH: mapped expert blob pointers per bucketed launch)
     int *lt_wgs = nullptr, *lt_went = nullptr, *lt_wng = nullptr;
     float *lt_wh = nullptr, *lt_wu = nullptr;
     // (DS4_PROMPT_CPU_LIGHT) off-pool file experts with few rows computed on CPU in parallel with GPU/helper
@@ -8096,6 +8097,15 @@ struct Model::Impl {
         }();
         return w;
     }
+    // DS4_LIGHT_BATCH=1 (opt-in, 0/unset: off; with DS4_PROMPT_LIGHT on EXL3): group non-window light experts into
+    // row-count buckets and launch one set_gate_up + set_down per bucket via SetArgs::eptr instead of n_exp=1 per expert.
+    static bool ds4_light_batch_on() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_LIGHT_BATCH");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
     bool light_ok(const Layer& L0) const {
         return prompt_light() > 0 && helper_id >= 0 && flow_helper && file_experts && !helper_dead.load() &&
                L0.lay.fmt != gg::kFmtMXFP4 && L0.n_cls == 1 && !L0.helper.empty();
@@ -8104,21 +8114,25 @@ struct Model::Impl {
     bool light_send(Dev& d, Chunk& c, const Layer& L0, const std::vector<int>& lv, const std::vector<int>& b, int T,
                     std::string& err, const std::function<void()>& on_host_ready = {}) {
         const int D = g.dim, cap = light_cap(), R = prompt_light(), nr = T * L0.k_exp;
+        const bool lbatch = !pk.gguf && ds4_light_batch_on();
         cudaStream_t s = d.st;
         if (c.lt_hx == nullptr) {   // (once: the lead's buffers, the helper's stream and scratch)
+            const size_t hh_rows = lbatch ? (size_t) cap : (size_t) R;
             bool ok = cudaHostAlloc((void**) &c.lt_hx, (size_t) cap * D * 4, cudaHostAllocMapped | cudaHostAllocPortable) ==
                           cudaSuccess &&
                       cudaHostAlloc((void**) &c.lt_hy, (size_t) cap * D * 4, cudaHostAllocMapped | cudaHostAllocPortable) ==
                           cudaSuccess &&
                       cudaHostAlloc((void**) &c.lt_hb, (size_t) (g.n_exp + 1) * 4,
                                     cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                      (!lbatch || cudaHostAlloc((void**) &c.lt_bep, (size_t) g.n_exp * 8,
+                                                cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) &&
                       cudaHostAlloc((void**) &c.lt_prow, (size_t) cap * 4, cudaHostAllocDefault) == cudaSuccess &&
                       cudaMalloc((void**) &c.lt_dprow, (size_t) cap * 4) == cudaSuccess &&
                       cudaEventCreateWithFlags(&c.lt_g, cudaEventDisableTiming) == cudaSuccess;
             ok = ok && cudaSetDevice(helper_id) == cudaSuccess &&
                  cudaStreamCreateWithFlags(&c.lt_st, cudaStreamNonBlocking) == cudaSuccess &&
                  (pk.gguf ? gg::prepare(c.lt_st) : x3::prepare(c.lt_st)) &&
-                 cudaMalloc((void**) &c.lt_hh, (size_t) R * g.ff * 2) == cudaSuccess &&
+                 cudaMalloc((void**) &c.lt_hh, hh_rows * g.ff * 2) == cudaSuccess &&
                  cudaMalloc((void**) &c.lt_ident, (size_t) cap * 4) == cudaSuccess &&
                  cudaEventCreateWithFlags(&c.lt_h, cudaEventDisableTiming) == cudaSuccess;
             if (ok) {
@@ -8132,8 +8146,8 @@ struct Model::Impl {
                 return false;
             }
             std::fprintf(stderr, "ds4: DS4_PROMPT_LIGHT=%d: a prompt chunk's experts of at most %d rows from the helper's "
-                                 "pool computed on CUDA%d, not copied (up to %d rows a layer)\n",
-                         R, R, helper_id, cap);
+                                 "pool computed on CUDA%d, not copied (up to %d rows a layer%s)\n",
+                         R, R, helper_id, cap, lbatch ? ", DS4_LIGHT_BATCH=1" : "");
         }
         const int WR = pk.gguf ? 0 : light_win();
         if (WR > 0 && c.lt_wgp == nullptr) {   // (once: the window launch's tables and the helper's gate / up rows)
@@ -8169,17 +8183,57 @@ struct Model::Impl {
             }
             c.lt_lcap = nr;
         }
+        std::vector<int> lv_ord;
+        const std::vector<int>* lv_use = &lv;
+        int WL_pre = pk.gguf ? 0 : light_win();
+        if (WL_pre > 0) {
+            int n = 0;
+            for (size_t q = 0; q < lv.size(); ++q) n += b[(size_t) lv[q] + 1] - b[(size_t) lv[q]] <= WL_pre;
+            x3::WinArgs t;
+            t.rows = true;
+            t.lay = L0.lay;
+            t.T = 0;
+            for (int v : lv) t.T += b[(size_t) v + 1] - b[(size_t) v];
+            t.k = 1;
+            t.max_groups = n;
+            t.n_embd = D;
+            t.n_ff = g.ff;
+            if (n > 0 && !x3::win_rows_covered(t)) {
+                static std::atomic<bool> said{false};
+                if (!said.exchange(true))
+                    std::fprintf(stderr,
+                                 "ds4: DS4_LIGHT_WIN: layer %d's %d light experts are not a window launch's (gate K %g, "
+                                 "up K %g, n_ff %d, %d rows); the set kernels take them (said once)\n",
+                                 L0.il, n, L0.lay.k2[0] / 2.0, L0.lay.k2[1] / 2.0, g.ff, t.T);
+                WL_pre = 0;
+            }
+        }
+        auto bucket_of = [&](int rows) -> int {
+            if (WL_pre > 0 && rows <= WL_pre) return 0;
+            if (rows <= 16) return 1;
+            if (rows <= 32) return 2;
+            if (rows <= 63) return 3;
+            if (rows <= 127) return 4;
+            return 5;
+        };
+        if (lbatch) {
+            std::vector<int> bkts[6];
+            for (int v : lv) bkts[bucket_of(b[(size_t) v + 1] - b[(size_t) v])].push_back(v);
+            lv_ord.reserve(lv.size());
+            for (int bi = 0; bi < 6; ++bi) lv_ord.insert(lv_ord.end(), bkts[bi].begin(), bkts[bi].end());
+            lv_use = &lv_ord;
+        }
         std::fill(c.lt_lidx, c.lt_lidx + nr, -1);
         int p = 0;
-        for (size_t q = 0; q < lv.size(); ++q) {
-            const int v = lv[q];
+        for (size_t q = 0; q < lv_use->size(); ++q) {
+            const int v = (*lv_use)[q];
             c.lt_hb[q] = p;
             for (int r = b[(size_t) v]; r < b[(size_t) v + 1]; ++r) {
                 c.lt_prow[p] = r;
                 c.lt_lidx[r] = p++;
             }
         }
-        c.lt_hb[lv.size()] = p;
+        c.lt_hb[lv_use->size()] = p;
         CK(cudaMemcpyAsync(c.lt_dprow, c.lt_prow, (size_t) p * 4, cudaMemcpyHostToDevice, s));
         CK(cudaMemcpyAsync(c.lt_dlidx, c.lt_lidx, (size_t) nr * 4, cudaMemcpyHostToDevice, s));
         const bool x_once = (light_x_once() || light_f16()) && T <= cap &&
@@ -8220,63 +8274,95 @@ struct Model::Impl {
         bool ok = cudaSetDevice(helper_id) == cudaSuccess;
         if (ok && c.lt_f16) half_f32(c.lt_hxf, c.lt_hx16, (size_t) T * D, c.lt_st);   // (DS4_LIGHT_F16: the rows in)
         int nw = 0, wrows = 0, wmax = 0;   // (DS4_LIGHT_WIN: its groups, rows, most rows a group)
-        int WL = WR;   // (DS4_LIGHT_WIN, this call's: 0 when the window launch would refuse it - decided up front, so
-                       //  those experts take the set kernels instead of failing the request)
-        if (WL > 0) {
-            int n = 0;
-            for (size_t q = 0; q < lv.size(); ++q) n += c.lt_hb[q + 1] - c.lt_hb[q] <= WL;
-            x3::WinArgs t;
-            t.rows = true;
-            t.lay = L0.lay;
-            t.T = c.lt_hb[lv.size()];
-            t.k = 1;
-            t.max_groups = n;
-            t.n_embd = D;
-            t.n_ff = g.ff;
-            if (n > 0 && !x3::win_rows_covered(t)) {
-                static std::atomic<bool> said{false};
-                if (!said.exchange(true))
-                    std::fprintf(stderr,
-                                 "ds4: DS4_LIGHT_WIN: layer %d's %d light experts are not a window launch's (gate K %g, "
-                                 "up K %g, n_ff %d, %d rows); the set kernels take them (said once)\n",
-                                 L0.il, n, L0.lay.k2[0] / 2.0, L0.lay.k2[1] / 2.0, g.ff, t.T);
-                WL = 0;
-            }
-        }
+        int WL = WL_pre;
         if (WL > 0) c.lt_wgs[0] = 0;
-        for (size_t q = 0; ok && q < lv.size(); ++q) {
-            const int e = L0.host_list[(size_t) (lv[q] - L0.pv_n)];
-            const int rows = c.lt_hb[q + 1] - c.lt_hb[q];
-            if (WL > 0 && rows <= WL) {   // (the window launch's: its rows are the packed rows hb[q] ..)
-                const uint8_t* wb = x3_pool(L0, e);
-                if (wb == nullptr) {
+        if (lbatch && c.lt_bep != nullptr) {
+            // Fill window experts (bucket 0) and launch one set_gate_up + set_down per row-count bucket via SetArgs::eptr.
+            for (size_t q = 0; ok && q < lv_use->size();) {
+                const int e0 = L0.host_list[(size_t) ((*lv_use)[q] - L0.pv_n)];
+                const int r0 = c.lt_hb[q + 1] - c.lt_hb[q];
+                const int bk = bucket_of(r0);
+                if (bk == 0) {
+                    const uint8_t* wb = x3_pool(L0, e0);
+                    if (wb == nullptr) {
+                        ok = false;
+                        break;
+                    }
+                    c.lt_wgp[nw] = (unsigned long long) wb;
+                    for (int r = c.lt_hb[q]; r < c.lt_hb[q + 1]; ++r) c.lt_went[wrows++] = r;
+                    c.lt_wgs[++nw] = wrows;
+                    wmax = std::max(wmax, r0);
+                    ++q;
+                    continue;
+                }
+                size_t q1 = q;
+                int bmax = 0;
+                while (q1 < lv_use->size()) {
+                    const int r1 = c.lt_hb[q1 + 1] - c.lt_hb[q1];
+                    if (bucket_of(r1) != bk) break;
+                    const int e1 = L0.host_list[(size_t) ((*lv_use)[q1] - L0.pv_n)];
+                    const uint8_t* wb = x3_pool(L0, e1);
+                    if (wb == nullptr) {
+                        ok = false;
+                        break;
+                    }
+                    c.lt_bep[q1] = (unsigned long long) wb;
+                    bmax = std::max(bmax, r1);
+                    ++q1;
+                }
+                if (!ok) break;
+                x3::SetArgs sa;
+                sa.wbase = nullptr;
+                sa.stride = 0;
+                sa.eptr = c.lt_bep + q;
+                sa.lay = L0.lay;
+                sa.n_exp = (int) (q1 - q);
+                sa.bounds = c.lt_hb + q;
+                sa.row0 = c.lt_hb[q];
+                sa.max_rows = bmax;
+                sa.n_embd = D;
+                sa.n_ff = g.ff;
+                sa.limit = g.lim;
+                sa.pre_rot_down = ds4_prerot_down_on();
+                x3::set_gate_up(sa, hx, D, xrow + sa.row0, c.lt_hh, g.ff, c.lt_st);
+                x3::set_down(sa, c.lt_hh, g.ff, hy + (size_t) sa.row0 * D, D, c.lt_st);
+                q = q1;
+            }
+        } else {
+            for (size_t q = 0; ok && q < lv_use->size(); ++q) {
+                const int e = L0.host_list[(size_t) ((*lv_use)[q] - L0.pv_n)];
+                const int rows = c.lt_hb[q + 1] - c.lt_hb[q];
+                if (WL > 0 && rows <= WL) {   // (the window launch's: its rows are the packed rows hb[q] ..)
+                    const uint8_t* wb = x3_pool(L0, e);
+                    if (wb == nullptr) {
+                        ok = false;
+                        break;
+                    }
+                    c.lt_wgp[nw] = (unsigned long long) wb;
+                    for (int r = c.lt_hb[q]; r < c.lt_hb[q + 1]; ++r) c.lt_went[wrows++] = r;
+                    c.lt_wgs[++nw] = wrows;
+                    wmax = std::max(wmax, rows);
+                    continue;
+                }
+                x3::SetArgs sa;
+                sa.wbase = x3_pool(L0, e);
+                sa.stride = L0.blob;
+                sa.lay = L0.lay;
+                sa.n_exp = 1;
+                sa.bounds = c.lt_hb + q;
+                sa.row0 = c.lt_hb[q];
+                sa.max_rows = c.lt_hb[q + 1] - c.lt_hb[q];
+                sa.n_embd = D;
+                sa.n_ff = g.ff;
+                sa.limit = g.lim;
+                if (sa.wbase == nullptr) {
                     ok = false;
                     break;
                 }
-                c.lt_wgp[nw] = (unsigned long long) wb;
-                for (int r = c.lt_hb[q]; r < c.lt_hb[q + 1]; ++r) c.lt_went[wrows++] = r;
-                c.lt_wgs[++nw] = wrows;
-                wmax = std::max(wmax, rows);
-                continue;
+                sa.pre_rot_down = ds4_prerot_down_on();
+                x3::set_gate_up(sa, hx, D, xrow + sa.row0, c.lt_hh, g.ff, c.lt_st);
+                x3::set_down(sa, c.lt_hh, g.ff, hy + (size_t) sa.row0 * D, D, c.lt_st);
             }
-            x3::SetArgs sa;
-            sa.wbase = x3_pool(L0, e);
-            sa.stride = L0.blob;
-            sa.lay = L0.lay;
-            sa.n_exp = 1;
-            sa.bounds = c.lt_hb + q;
-            sa.row0 = c.lt_hb[q];
-            sa.max_rows = c.lt_hb[q + 1] - c.lt_hb[q];
-            sa.n_embd = D;
-            sa.n_ff = g.ff;
-            sa.limit = g.lim;
-            if (sa.wbase == nullptr) {
-                ok = false;
-                break;
-            }
-            sa.pre_rot_down = ds4_prerot_down_on();
-            x3::set_gate_up(sa, hx, D, xrow + sa.row0, c.lt_hh, g.ff, c.lt_st);
-            x3::set_down(sa, c.lt_hh, g.ff, hy + (size_t) sa.row0 * D, D, c.lt_st);
         }
         if (ok && nw > 0) {   // (DS4_LIGHT_WIN) one launch pair for those: an entry a packed row, out at lt_hy's row
             *c.lt_wng = nw;
