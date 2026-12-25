@@ -8272,6 +8272,7 @@ struct Model::Impl {
                 ok = false;
                 break;
             }
+            sa.pre_rot_down = ds4_prerot_down_on();
             x3::set_gate_up(sa, hx, D, xrow + sa.row0, c.lt_hh, g.ff, c.lt_st);
             x3::set_down(sa, c.lt_hh, g.ff, hy + (size_t) sa.row0 * D, D, c.lt_st);
         }
@@ -8322,6 +8323,21 @@ struct Model::Impl {
             return v != nullptr ? std::max(64, std::atoi(v)) : 1024;
         }();
         return n;
+    }
+    static bool ds4_prerot_down_on() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_PREROT_DOWN");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    static bool ds4_gu_x16_on() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_EXL3_GU_X16");
+            if (v == nullptr) v = std::getenv("MAYA_EXL3_GU_X16");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
     }
     static bool prompt_cpu_resident_only() {
         static const bool on = [] {
@@ -8576,6 +8592,8 @@ struct Model::Impl {
                                       d.st, err))
                             return false;
                 } else {
+                    sa.pre_rot_down = ds4_prerot_down_on() && dump_y == nullptr;
+                    sa.x16 = ds4_gu_x16_on() ? c.x16 : nullptr;
                     x3::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st);
                     x3::set_down(sa, c.h16, FF, c.y, D, d.st);
                 }
@@ -19024,7 +19042,7 @@ struct Model::Impl {
                         const size_t n = (size_t) T * D;
                         hp_f16_to_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, hs>>>(hx16, hx, n);
                     }
-                } else if (!is_exl3) {
+                } else if (!is_exl3 || ds4_gu_x16_on()) {
                     x3::rows_f16(hx, D, nullptr, T, D, hx16, hs);
                 }
                 moe_sort(hridx, T, L0.k_exp, L0.hp_vs_dev, nh + 1, hp.bounds, hp.row_tok, hp.pos, hs);
@@ -19060,6 +19078,8 @@ struct Model::Impl {
                         gg::set_down(sa, hp.h16, FF, hp.y, D, hs);
                     } else {
                         // EXL3：HIP 下 8060S (gfx1151) 会自动命中 RunWmmaGateUp / RunWmmaDown RDNA3 WMMA 路径
+                        sa.pre_rot_down = ds4_prerot_down_on();
+                        sa.x16 = ds4_gu_x16_on() ? hx16 : nullptr;
                         x3::set_gate_up(sa, hx, D, hp.row_tok + a, hp.h16, FF, hs);
                         x3::set_down(sa, hp.h16, FF, hp.y, D, hs);
                     }

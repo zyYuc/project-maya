@@ -206,6 +206,8 @@ struct SetArgs {
     int n_embd = 4096, n_ff = 2048;
     float limit = 0.0f;
     int skip_ge = 0;    // (ds4's low-bit GGUF experts) > 0: experts of at least this many rows are the caller's (FP16 GEMMs)
+    const uint16_t* x16 = nullptr;   // (opt-in) pre-converted FP16 input rows [rows][ldx] for set_gate_up (MAYA_EXL3_GU_X16)
+    bool pre_rot_down = false;       // (opt-in) set_gate_up rotates swiglu output by down.suh + had128 into h16; set_down loads raw uint2
 };
 /// h[local row] = FP16 clamped swiglu of gate and up over x[row_idx[local row]] (F32 rows, ldx floats apart).
 void set_gate_up(const SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh, cudaStream_t s);
