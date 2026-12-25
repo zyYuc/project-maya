@@ -845,7 +845,7 @@ struct Chunk {
           *latent = nullptr, *ikr = nullptr, *q = nullptr, *o = nullptr, *oa = nullptr, *iq = nullptr, *iw = nullptr,
           *scores = nullptr, *bm = nullptr, *mix = nullptr, *a_pre = nullptr, *a_post = nullptr, *a_comb = nullptr,
           *f_pre = nullptr, *f_post = nullptr, *f_comb = nullptr, *pre = nullptr, *glog = nullptr, *rw = nullptr,
-          *sg = nullptr, *su = nullptr, *y = nullptr, *eg_x = nullptr, *eg_kv = nullptr;
+          *row_w = nullptr, *sg = nullptr, *su = nullptr, *y = nullptr, *eg_x = nullptr, *eg_kv = nullptr;
     uint16_t *x16 = nullptr, *qr16 = nullptr, *o16 = nullptr, *oa16 = nullptr, *lat16 = nullptr, *sh16 = nullptr,
              *h16 = nullptr, *eg_x16 = nullptr, *ext = nullptr, *w16 = nullptr, *emb = nullptr;
     size_t w16_elems = 0;
@@ -2041,6 +2041,7 @@ struct Model::Impl {
         uint16_t* x16 = nullptr;    // on helper_id [C][D]
         int* bounds = nullptr;      // one boundary per expert plus sentinel and final end
         int* row_tok = nullptr;     // on helper_id [C * kPicks]
+        float* row_w = nullptr;     // on helper_id [C * kPicks] (DS4_FUSED_MOE_ACC)
         int* pos = nullptr;         // on helper_id [C * kPicks]
         uint16_t* h16 = nullptr;    // on helper_id [C * FF]
         float* y = nullptr;         // on helper_id [C * D]
@@ -6329,6 +6330,7 @@ struct Model::Impl {
             put(c.cand, Z * cand_stride()), put(c.mix, Z * 32), put(c.a_pre, Z * 8), put(c.a_post, Z * 8);
             put(c.a_comb, Z * 64), put(c.f_pre, Z * 8), put(c.f_post, Z * 8), put(c.f_comb, Z * 64), put(c.pre, Z * 8);
             put(c.glog, Z * 1024), put(c.ridx, Z * kPicks), put(c.rw, Z * kPicks), put(c.row_tok, Z * kPicks);
+            put(c.row_w, Z * kPicks);
             put(c.pos, Z * kPicks), put(c.sg, Z * FF), put(c.su, Z * FF), put(c.sh16, Z * FF), put(c.h16, Z * FF);
             put(c.y, Z * D + 32);   // (+32: allreduce_dma's FP16 pieces in it)
             if (c.has_first) put(c.emb, Z * D);
@@ -8339,6 +8341,13 @@ struct Model::Impl {
         }();
         return on;
     }
+    static bool ds4_fused_moe_acc_on() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_FUSED_MOE_ACC");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
     static bool prompt_cpu_resident_only() {
         static const bool on = [] {
             const char* v = ds4_env("DS4_PROMPT_CPU_RESIDENT_ONLY");
@@ -8579,6 +8588,7 @@ struct Model::Impl {
                         sa.max_rows = rest;
                     }
                 }
+                bool did_fused_acc = false;
                 if (sa.lay.fmt == gg::kFmtMXFP4) {
                     if (sa.max_rows > 0)
                         gg::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st, c.x16);   // (c.x16: rows_f16 of c.x)
@@ -8594,8 +8604,18 @@ struct Model::Impl {
                 } else {
                     sa.pre_rot_down = ds4_prerot_down_on() && dump_y == nullptr;
                     sa.x16 = ds4_gu_x16_on() ? c.x16 : nullptr;
+                    const bool use_fused_acc = ds4_fused_moe_acc_on() && sa.lay.fmt == 0 && sa.mix.n == 0 &&
+                                               !(c.acc64 != nullptr && chunk_par()) && dump_y == nullptr &&
+                                               c.row_w != nullptr && x3::set_down_fused_supported(sa);
                     x3::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st);
-                    x3::set_down(sa, c.h16, FF, c.y, D, d.st);
+                    if (use_fused_acc) {
+                        sa.acc_tok = c.row_tok + a;
+                        sa.acc_w = c.row_w + a;
+                        x3::set_down(sa, c.h16, FF, c.acc, D, d.st);
+                        did_fused_acc = true;
+                    } else {
+                        x3::set_down(sa, c.h16, FF, c.y, D, d.st);
+                    }
                 }
                 if (dump_y != nullptr && (dump_y_layer < 0 || l.il == dump_y_layer)) {
                     std::vector<int> bb(b + i0, b + j + 1);
@@ -8613,10 +8633,12 @@ struct Model::Impl {
                     std::fwrite(yv.data(), 4, yv.size(), dump_y);
                     std::fflush(dump_y);
                 }
-                if (c.acc64 != nullptr && chunk_par())
-                    moe_combine_x(c.acc64, c.y, c.pos, c.rw, T, l.k_exp, a, a + nrows, D, d.st);
-                else
-                    moe_combine(c.acc, c.y, c.pos, c.rw, T, l.k_exp, a, a + nrows, D, d.st);
+                if (!did_fused_acc) {
+                    if (c.acc64 != nullptr && chunk_par())
+                        moe_combine_x(c.acc64, c.y, c.pos, c.rw, T, l.k_exp, a, a + nrows, D, d.st);
+                    else
+                        moe_combine(c.acc, c.y, c.pos, c.rw, T, l.k_exp, a, a + nrows, D, d.st);
+                }
             }
             i0 = j;
         }
@@ -18882,7 +18904,7 @@ struct Model::Impl {
         cudaSetDevice(cur);
         hp.h_x = nullptr; hp.h_ridx = nullptr; hp.h_rw = nullptr; hp.h_out = nullptr;
         hp.d_x = nullptr; hp.d_ridx = nullptr; hp.d_rw = nullptr; hp.d_out = nullptr;
-        hp.x16 = nullptr; hp.bounds = nullptr; hp.row_tok = nullptr; hp.pos = nullptr;
+        hp.x16 = nullptr; hp.bounds = nullptr; hp.row_tok = nullptr; hp.row_w = nullptr; hp.pos = nullptr;
         hp.h16 = nullptr; hp.y = nullptr; hp.ppos = nullptr; hp.pone = nullptr;
         hp.lead_dev = -1;
         hp.C = 0;
@@ -18957,6 +18979,7 @@ struct Model::Impl {
         hp.x16 = (uint16_t*) hdev((size_t) C * D * 2);
         hp.bounds = (int*) hdev(((size_t) g.n_exp + 2) * sizeof(int));
         hp.row_tok = (int*) hdev((size_t) C * kPicks * 4);
+        hp.row_w = (float*) hdev((size_t) C * kPicks * 4);
         hp.pos = (int*) hdev((size_t) C * kPicks * 4);
         hp.h16 = (uint16_t*) hdev((size_t) row_cap * FF * 2);
         hp.y = (float*) hdev((size_t) row_cap * D * 4);
@@ -19045,7 +19068,8 @@ struct Model::Impl {
                 } else if (!is_exl3 || ds4_gu_x16_on()) {
                     x3::rows_f16(hx, D, nullptr, T, D, hx16, hs);
                 }
-                moe_sort(hridx, T, L0.k_exp, L0.hp_vs_dev, nh + 1, hp.bounds, hp.row_tok, hp.pos, hs);
+                moe_sort(hridx, T, L0.k_exp, L0.hp_vs_dev, nh + 1, hp.bounds, hp.row_tok, hp.pos, hs,
+                         ds4_fused_moe_acc_on() ? hrw : nullptr, ds4_fused_moe_acc_on() ? hp.row_w : nullptr);
                 ok = cudaMemsetAsync(hout, 0, (size_t) T * D * 4, hs) == cudaSuccess;
             }
             const size_t stride = align256(L0.blob);
@@ -19069,6 +19093,7 @@ struct Model::Impl {
                     sa.n_embd = D;
                     sa.n_ff = FF;
                     sa.limit = g.lim;
+                    bool did_fused_acc = false;
                     if (!is_exl3) {
 #if defined(MAYA_USE_HIP)
                         gg::iq::MmqRowsScope mmq_rows(nrows, bh.data() + i0);
@@ -19080,10 +19105,19 @@ struct Model::Impl {
                         // EXL3：HIP 下 8060S (gfx1151) 会自动命中 RunWmmaGateUp / RunWmmaDown RDNA3 WMMA 路径
                         sa.pre_rot_down = ds4_prerot_down_on();
                         sa.x16 = ds4_gu_x16_on() ? hx16 : nullptr;
+                        const bool use_fused_acc = ds4_fused_moe_acc_on() && sa.lay.fmt == 0 && sa.mix.n == 0 &&
+                                                   hp.row_w != nullptr && x3::set_down_fused_supported(sa);
                         x3::set_gate_up(sa, hx, D, hp.row_tok + a, hp.h16, FF, hs);
-                        x3::set_down(sa, hp.h16, FF, hp.y, D, hs);
+                        if (use_fused_acc) {
+                            sa.acc_tok = hp.row_tok + a;
+                            sa.acc_w = hp.row_w + a;
+                            x3::set_down(sa, hp.h16, FF, hout, D, hs);
+                            did_fused_acc = true;
+                        } else {
+                            x3::set_down(sa, hp.h16, FF, hp.y, D, hs);
+                        }
                     }
-                    moe_combine(hout, hp.y, hp.pos, hrw, T, L0.k_exp, a, a + nrows, D, hs);
+                    if (!did_fused_acc) moe_combine(hout, hp.y, hp.pos, hrw, T, L0.k_exp, a, a + nrows, D, hs);
                 }
                 i0 = j;
             }
@@ -22870,7 +22904,8 @@ struct Model::Impl {
         } else {
             CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (this member's)
         }
-        moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
+        moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s,
+                 ds4_fused_moe_acc_on() ? c.rw : nullptr, ds4_fused_moe_acc_on() ? c.row_w : nullptr);
         if (side) {
             CK(cudaEventRecord(d.ol_q, s));
             CK(cudaStreamWaitEvent(d.st2, d.ol_q, 0));

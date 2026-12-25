@@ -4800,7 +4800,8 @@ __global__ void engram_dequant_tok_kernel(const uint8_t* __restrict__ src, size_
 template <bool FILL>
 __global__ void __launch_bounds__(kThreads) moe_sort_kernel(const int* __restrict__ idx, int T, int k,
                                                             const int* __restrict__ vs, int* bounds, int* row_tok,
-                                                            int* pos) {
+                                                            int* pos, const float* __restrict__ rw_in = nullptr,
+                                                            float* row_w = nullptr) {
     pdl_wait();
     pdl_trigger();
     const int slot = blockIdx.x;
@@ -4826,6 +4827,7 @@ __global__ void __launch_bounds__(kThreads) moe_sort_kernel(const int* __restric
             const int r = base_s + before + __popc(m & ((1u << lane) - 1u));
             row_tok[r] = t;
             pos[(size_t) t * kPicks + i] = r;
+            if (row_w != nullptr) row_w[r] = rw_in[(size_t) t * kPicks + i];
         }
         __syncthreads();
         if (threadIdx.x == 0) base_s += total;
@@ -5467,10 +5469,10 @@ void engram_dequant_tok(const uint8_t* src, size_t per, int cols, int T, int hd,
     if (T > 0) pdl_launch(engram_dequant_tok_kernel, T * cols, kThreads, 0, s, src, per, cols, hd, out, fmt);
 }
 void moe_sort(const int* idx, int T, int k, const int* vs, int n_vs, int* bounds, int* row_tok, int* pos,
-              cudaStream_t s) {
-    pdl_launch(moe_sort_kernel<false>, n_vs, kThreads, 0, s, idx, T, k, vs, bounds, row_tok, pos);
+              cudaStream_t s, const float* rw_in, float* row_w) {
+    pdl_launch(moe_sort_kernel<false>, n_vs, kThreads, 0, s, idx, T, k, vs, bounds, row_tok, pos, nullptr, nullptr);
     pdl_launch(bounds_scan_kernel, 1, 32, 0, s, bounds, n_vs);
-    pdl_launch(moe_sort_kernel<true>, n_vs, kThreads, 0, s, idx, T, k, vs, bounds, row_tok, pos);
+    pdl_launch(moe_sort_kernel<true>, n_vs, kThreads, 0, s, idx, T, k, vs, bounds, row_tok, pos, rw_in, row_w);
 }
 // (DS4_LANE_PARITY) the prompt path's expert sum in exact fixed point: each pick's w y (exact in F64) times 2^32,
 // rounded to an integer once, summed in int64 - an exact, order-free sum, so the sets' order (VRAM slots first, then

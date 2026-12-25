@@ -1137,6 +1137,30 @@ __device__ __forceinline__ void block_out(const float* red, const uint16_t* svh,
         for (int i = 0; i < 4; ++i) dst[c0 + i] = __fmul_rn(v[i], s[i]);
     }
 }
+// Fused weighted scatter-add into acc[tok] (DS4_FUSED_MOE_ACC): had128 -> svh * w -> atomicAdd
+__device__ __forceinline__ void block_out_acc(const float* red, const uint16_t* svh, float w, float* acc_row) {
+    const int lane = threadIdx.x & 31;
+    const int c0 = lane * 4;
+    float v[4], s[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = red[c0 + i];
+    had128(v, lane);
+    if (((uintptr_t) svh & 7u) == 0u) {
+        const uint2 u = *reinterpret_cast<const uint2*>(svh + c0);
+        const __half2* h2 = reinterpret_cast<const __half2*>(&u);
+        const float2 f0 = __half22float2(h2[0]);
+        const float2 f1 = __half22float2(h2[1]);
+        s[0] = f0.x;
+        s[1] = f0.y;
+        s[2] = f1.x;
+        s[3] = f1.y;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) s[i] = h2f(svh[c0 + i]);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) atomicAdd(acc_row + c0 + i, __fmul_rn(v[i], __fmul_rn(s[i], w)));
+}
 // ... the same into the lane's own 4 (the shaped kernels' gate in registers: the lane that makes them uses them)
 __device__ __forceinline__ void block_out_r(const float* red, const uint16_t* svh, float (&dst)[4]) {
     const int lane = threadIdx.x & 31;
@@ -3184,7 +3208,8 @@ __device__ void block_gemm_w(const uint32_t* __restrict__ tr, int ld, int tc0, i
 
 // a block's rows [row, row + nc) of one expert (gemm(r, in): part r's NR-row product, its out): gate / up into h
 // through the clamped swiglu (and optional down.suh + had128 pre-rotation), or down into y - hip_set_kernel's arithmetic
-template <int NR, bool gate_up, bool GateReg = false, bool UseX16 = false, bool PreRot = false, class Gemm>
+template <int NR, bool gate_up, bool GateReg = false, bool UseX16 = false, bool PreRot = false,
+          bool FusedAcc = false, class Gemm>
 __device__ __forceinline__ void set_rows_w(const SetArgs& a, Gemm&& gemm, const uint16_t* svh0, const uint16_t* svh1,
                                            const uint16_t* svh2, const float* x, int ldx, const int* idx, uint16_t* h,
                                            int ldh, float* y, int ldy, int row, int nc, int g, float* gate,
@@ -3286,12 +3311,20 @@ __device__ __forceinline__ void set_rows_w(const SetArgs& a, Gemm&& gemm, const 
         for (int j = 0; j < NR / 8; ++j)
             if (warp + 8 * j < nc) in[j].h = h + (size_t) (row + warp + 8 * j) * ldh;
         const float* o = gemm(2, in);
-        for (int rr = warp; rr < nc; rr += kWarps)
-            block_out(o + rr * kCols, svh2 + g * kCols, y + (size_t) (row + rr) * ldy + g * kCols);
+        for (int rr = warp; rr < nc; rr += kWarps) {
+            if constexpr (FusedAcc) {
+                const int tok = a.acc_tok[row + rr];
+                const float w = a.acc_w[row + rr];
+                block_out_acc(o + rr * kCols, svh2 + g * kCols, w, y + (size_t) tok * ldy + g * kCols);
+            } else {
+                block_out(o + rr * kCols, svh2 + g * kCols, y + (size_t) (row + rr) * ldy + g * kCols);
+            }
+        }
     }
 }
 
-template <int K2, int cb, bool gate_up, int NR, bool Perm, bool Shaped = false, bool UseX16 = false, bool PreRot = false>
+template <int K2, int cb, bool gate_up, int NR, bool Perm, bool Shaped = false, bool UseX16 = false,
+          bool PreRot = false, bool FusedAcc = false>
 __device__ __forceinline__ void wmma_set_body(const SetArgs& a, const float* x, int ldx, const int* idx, uint16_t* h,
                                               int ldh, float* y, int ldy) {
 #if defined(EXL3_WMMA_RDNA4)
@@ -3318,7 +3351,7 @@ __device__ __forceinline__ void wmma_set_body(const SetArgs& a, const float* x, 
         return sm.out;
     };
     const uint16_t* suh2 = PreRot && gate_up ? (const uint16_t*) (blob + a.lay.suh[2]) : nullptr;
-    set_rows_w<NR, gate_up, kGateReg, UseX16, PreRot>(
+    set_rows_w<NR, gate_up, kGateReg, UseX16, PreRot, FusedAcc>(
         a, gemm, (const uint16_t*) (blob + a.lay.svh[0]), (const uint16_t*) (blob + a.lay.svh[1]),
         (const uint16_t*) (blob + a.lay.svh[2]), x, ldx, idx, h, ldh, y, ldy, row, nc, g, gate, suh2);
 }
@@ -3329,17 +3362,19 @@ __global__ void __launch_bounds__(kThreads) wmma_set_kernel(SetArgs a, const flo
 }
 #if defined(MAYA_USE_HIP)
 // gfx11's shaped prompt kernels (wmma_shape): the same, with the compiler fitting the registers to 8 waves a SIMD
-template <int K2, int cb, bool gate_up, int NR, bool Perm, bool UseX16 = false, bool PreRot = false>
+template <int K2, int cb, bool gate_up, int NR, bool Perm, bool UseX16 = false, bool PreRot = false,
+          bool FusedAcc = false>
 __global__ void __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(8)))
 wmma_set8_kernel(SetArgs a, const float* x, int ldx, const int* idx, uint16_t* h, int ldh, float* y, int ldy) {
-    wmma_set_body<K2, cb, gate_up, NR, Perm, true, UseX16, PreRot>(a, x, ldx, idx, h, ldh, y, ldy);
+    wmma_set_body<K2, cb, gate_up, NR, Perm, true, UseX16, PreRot, FusedAcc>(a, x, ldx, idx, h, ldh, y, ldy);
 }
 // ... 64-row blocks fitted to 6 waves a SIMD: their LDS (~41 KB) lets three blocks a WGP run, 6 waves, and the decoded
 // tile feeds four activation tiles (-7 to -12 % kernel time from 128 rows a set against 32-row blocks at 8 waves)
-template <int K2, int cb, bool gate_up, int NR, bool Perm, bool UseX16 = false, bool PreRot = false>
+template <int K2, int cb, bool gate_up, int NR, bool Perm, bool UseX16 = false, bool PreRot = false,
+          bool FusedAcc = false>
 __global__ void __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(6)))
 wmma_set6_kernel(SetArgs a, const float* x, int ldx, const int* idx, uint16_t* h, int ldh, float* y, int ldy) {
-    wmma_set_body<K2, cb, gate_up, NR, Perm, true, UseX16, PreRot>(a, x, ldx, idx, h, ldh, y, ldy);
+    wmma_set_body<K2, cb, gate_up, NR, Perm, true, UseX16, PreRot, FusedAcc>(a, x, ldx, idx, h, ldh, y, ldy);
 }
 #endif
 
@@ -4831,29 +4866,41 @@ template <int K2, int cb> struct RunWmmaGateUp {
         });
     }
 };
+bool set_down_fused_supported(const SetArgs& sa) {
+#if defined(MAYA_USE_HIP)
+    return wmma_now() && wmma_shape() && sa.mix.n == 0 && sa.lay.cb == 2 && k2_prerot_ok(sa.lay.k2[2]);
+#else
+    (void) sa;
+    return false;
+#endif
+}
 template <int K2, int cb> struct RunWmmaDown {
     static void run(const SetArgs& a, const uint16_t* h, int ldh, float* y, int ldy, cudaStream_t s) {
 #if defined(MAYA_USE_HIP)
         if constexpr (K2 == 4 || K2 == 5 || K2 == 6 || K2 == 8)
             if (wmma_shape()) {
                 const bool pre_rot = (cb == 2) && can_prerot_down(a, h, ldh);
+                const bool fused_acc = (cb == 2) && a.acc_tok != nullptr && a.acc_w != nullptr && a.mix.n == 0;
                 auto go = [&](auto nr, auto w6) {
                     constexpr int NR = decltype(nr)::value;
                     const dim3 grid((a.max_rows + NR - 1) / NR, a.n_embd / kCols, a.n_exp);
-                    auto launch = [&](auto pr_c) {
+                    auto launch = [&](auto pr_c, auto fa_c) {
                         constexpr bool PR = decltype(pr_c)::value;
+                        constexpr bool FA = decltype(fa_c)::value;
                         if constexpr (decltype(w6)::value)
-                            wmma_set6_kernel<K2, cb, false, NR, true, false, PR><<<grid, kThreads, 0, s>>>(
+                            wmma_set6_kernel<K2, cb, false, NR, true, false, PR, FA><<<grid, kThreads, 0, s>>>(
                                 a, nullptr, 0, nullptr, const_cast<uint16_t*>(h), ldh, y, ldy);
                         else
-                            wmma_set8_kernel<K2, cb, false, NR, true, false, PR><<<grid, kThreads, 0, s>>>(
+                            wmma_set8_kernel<K2, cb, false, NR, true, false, PR, FA><<<grid, kThreads, 0, s>>>(
                                 a, nullptr, 0, nullptr, const_cast<uint16_t*>(h), ldh, y, ldy);
                     };
                     if constexpr (cb == 2) {
-                        if (pre_rot) launch(std::true_type{});
-                        else launch(std::false_type{});
+                        if (pre_rot && fused_acc) launch(std::true_type{}, std::true_type{});
+                        else if (pre_rot) launch(std::true_type{}, std::false_type{});
+                        else if (fused_acc) launch(std::false_type{}, std::true_type{});
+                        else launch(std::false_type{}, std::false_type{});
                     } else {
-                        launch(std::false_type{});
+                        launch(std::false_type{}, std::false_type{});
                     }
                 };
                 if (a.max_rows >= 128) go(std::integral_constant<int, 64>{}, std::true_type{});

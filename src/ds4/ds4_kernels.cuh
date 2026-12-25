@@ -522,7 +522,7 @@ void signal_seq(unsigned* flag, unsigned seq, cudaStream_t s);
 /// slot vs[expert] (n_vs of them: the VRAM slots, then the experts streamed in), each slot's rows in token order:
 /// bounds[n_vs + 1], row_tok[r], pos[t][i] (the pick's sorted row, rows kPicks apart).
 void moe_sort(const int* idx, int T, int k, const int* vs, int n_vs, int* bounds, int* row_tok, int* pos,
-              cudaStream_t s);
+              cudaStream_t s, const float* rw_in = nullptr, float* row_w = nullptr);
 /// acc[t] += w[t][i] * y[pos[t][i] - r0] for each pick of t (in pick order) whose sorted row is in [r0, r1).
 /// (DS4_LANE_PARITY) moe_combine's sum exact and order-free: acc64 (2^-32 units) += round(w y 2^32) for each pick;
 /// moe_x_finish: acc[i] += acc64[i] 2^-32 (one F32 rounding) after the layer's last set

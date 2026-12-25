@@ -208,7 +208,11 @@ struct SetArgs {
     int skip_ge = 0;    // (ds4's low-bit GGUF experts) > 0: experts of at least this many rows are the caller's (FP16 GEMMs)
     const uint16_t* x16 = nullptr;   // (opt-in) pre-converted FP16 input rows [rows][ldx] for set_gate_up (MAYA_EXL3_GU_X16)
     bool pre_rot_down = false;       // (opt-in) set_gate_up rotates swiglu output by down.suh + had128 into h16; set_down loads raw uint2
+    const int* acc_tok = nullptr;    // (opt-in) fused scatter-add into acc[acc_tok[local_row]] * acc_w[local_row] (DS4_FUSED_MOE_ACC)
+    const float* acc_w = nullptr;
 };
+/// Whether set_down supports fused weighted atomicAdd scatter-add for `a` on the current device.
+bool set_down_fused_supported(const SetArgs& a);
 /// h[local row] = FP16 clamped swiglu of gate and up over x[row_idx[local row]] (F32 rows, ldx floats apart).
 void set_gate_up(const SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh, cudaStream_t s);
 /// y[local row] = down(h[local row]) (F32 rows, ldy floats apart).
