@@ -48,6 +48,7 @@
 #include "ds4_pool.hpp"
 #include "ds4_path_policy.hpp"
 #include "ds4_place.hpp"
+#include "ds4_yoco_plan.hpp"
 #include "ds4_prefill_stats.hpp"
 #include "ds4_prompt_mem.hpp"
 #include "ds4_ram_slice.hpp"
@@ -1254,6 +1255,8 @@ struct WinPlan {
     int snap_t[kSnapN] = {}, snap_ix[kSnapN] = {};
     int eg_slot = -1;       // (a run of chunks, layer-major) the Engram rows' slot (-1: k % 2)
     bool eg_late = false;   // (DS4_EG_LATE) an Engram layer waits for its own table's rows (eg_layer_seq), not the chunk
+    bool src_put_skip = false; // (YOCO mid-chunk cut: first kv_only half defers remote src xfer_put to second half)
+    int src_put_lead = 0;      // (YOCO mid-chunk cut: second half ships [p0 - src_put_lead, p0 + T) in one xfer_put)
     unsigned vl = 0;        // (a window) bit t: token t is inside a picture's span (routed with the image bias)
     // (--parallel, Impl::step_multi) rows of nrow conversations instead of a window of one: row t is conversation
     // rseq[t]'s token at position rpos[t] (0: a window of the bound conversation from p0)
@@ -6680,7 +6683,6 @@ struct Model::Impl {
                     }
                     c.ring_n = std::max(Chunk::kParts, (int) ((mb << 20) / stride) / Chunk::kParts * Chunk::kParts);
                 }
-                if (!dalloc(d, c.ring, (size_t) c.ring_n * stride, err)) return false;
             }
             const size_t down_b = flow_down_bytes((int) di);   // (the flow's down scratch, where it takes one)
             if (down_b > 0 && !dalloc(d, c.down, down_b, err)) return false;
@@ -6713,6 +6715,35 @@ struct Model::Impl {
             CK(cudaEventCreateWithFlags(&c.ar_done, cudaEventDisableTiming));
             d.prompt += d.scratch - s0;
             d.scratch = s0;
+        }
+        // Equalize prompt staging ring capacity across members of each TP group so every rank produces the exact
+        // same streamed batch count `nb` (prevents `nb <= P` branch divergence under uneven TP splits, #1999).
+        {
+            for (const Group& G : groups) {
+                if (G.mem.size() <= 1) continue;
+                int min_rn = 0;
+                for (int di : G.mem) {
+                    const Chunk* cp = chunks[(size_t) di].get();
+                    if (cp != nullptr && cp->ring_stride > 0 && cp->ring_n > 0)
+                        min_rn = min_rn == 0 ? cp->ring_n : std::min(min_rn, cp->ring_n);
+                }
+                if (min_rn > 0) {
+                    for (int di : G.mem) {
+                        Chunk* cp = chunks[(size_t) di].get();
+                        if (cp != nullptr && cp->ring_stride > 0) cp->ring_n = min_rn;
+                    }
+                }
+            }
+            for (size_t di = 0; di < devs.size(); ++di) {
+                Chunk* cp = chunks[di].get();
+                if (cp == nullptr || cp->ring_stride == 0 || cp->ring_n <= 0) continue;
+                Dev& d = devs[di];
+                cudaSetDevice(d.id);
+                const size_t s0 = d.scratch;
+                if (!dalloc(d, cp->ring, (size_t) cp->ring_n * cp->ring_stride, err)) return false;
+                d.prompt += d.scratch - s0;
+                d.scratch = s0;
+            }
         }
         return true;
     }
@@ -22799,29 +22830,32 @@ struct Model::Impl {
                     }
                 }
             }
-            if (l.kv_src && ng > 0) {
-                Finish fc;
-                fc.rd = g.rd;
-                fc.pos = (int) (g_first * R);
-                fc.pos_step = R;
-                fc.freqs = freqs;
-                fc.quant = 2;
-                fc.pdst = sr.ckv[(size_t) l.dev] + (size_t) g_first * ckv_rb();
-                fc.pdst_stride = (long long) ckv_rb();
-                finish(const_cast<float*>(latent), ng, HD, HD, fc, s);
-                if (mi == 0 && sr.remote) {   // the new rows for the other groups' readers (slot k % 2, once
+            if (l.kv_src) {
+                if (ng > 0) {
+                    Finish fc;
+                    fc.rd = g.rd;
+                    fc.pos = (int) (g_first * R);
+                    fc.pos_step = R;
+                    fc.freqs = freqs;
+                    fc.quant = 2;
+                    fc.pdst = sr.ckv[(size_t) l.dev] + (size_t) g_first * ckv_rb();
+                    fc.pdst_stride = (long long) ckv_rb();
+                    finish(const_cast<float*>(latent), ng, HD, HD, fc, s);
+                }
+                const YocoSrcPutRange put = yoco_src_put_range(p0, T, R, wp.src_put_skip, wp.src_put_lead);
+                if (put.emit && mi == 0 && sr.remote) {   // the new rows for the other groups' readers (slot k % 2, once
                     const int slot = wp.k % 2;  // they took the chunk before last's)
                     if (wp.k >= 2)
                         for (int r : sr.readers) wait_flags(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, 1, 32, wp.win - 2, s);
                     Xfer x;
-                    x.src[0] = fc.pdst;
+                    x.src[0] = sr.ckv[(size_t) l.dev] + (size_t) put.g_first * ckv_rb();
                     x.dst[0] = sr.stage(slot);
-                    x.bytes[0] = (size_t) ng * ckv_rb();
+                    x.bytes[0] = (size_t) put.ng * ckv_rb();
                     x.n = 1;
                     if (l.owns_k && srcs[(size_t) l.ik_src].ik[(size_t) l.dev] != nullptr) {
-                        x.src[1] = srcs[(size_t) l.ik_src].ik[(size_t) l.dev] + (size_t) g_first * ik_rb();
+                        x.src[1] = srcs[(size_t) l.ik_src].ik[(size_t) l.dev] + (size_t) put.g_first * ik_rb();
                         x.dst[1] = sr.stage(slot) + x_cap() * ckv_rb();
-                        x.bytes[1] = (size_t) ng * ik_rb();
+                        x.bytes[1] = (size_t) put.ng * ik_rb();
                         x.n = 2;
                     }
                     xfer_put(x, sr.flag(slot), wp.win, d.xcnt, s);
@@ -23499,6 +23533,8 @@ struct Model::Impl {
         if (il == run.yoco) {
             WinPlan w0 = wp;
             w0.snap_n = 0;
+            w0.src_put_skip = true;
+            w0.src_put_lead = 0;
             if (!layer_chunk(L0, mi, p0, r0, w0, S, err, true)) return false;
         }
         Chunk& c = *chunks[(size_t) member(L0, mi).dev];
@@ -23514,6 +23550,8 @@ struct Model::Impl {
         c.cand += (size_t) r0 * cand_stride();
         WinPlan w1 = wp;
         w1.snap_n = 0;
+        w1.src_put_skip = false;
+        w1.src_put_lead = (il == run.yoco) ? r0 : 0;
         for (int i = 0; i < wp.snap_n; ++i)
             if (wp.snap_t[i] >= r0) {
                 w1.snap_t[w1.snap_n] = wp.snap_t[i] - r0;
