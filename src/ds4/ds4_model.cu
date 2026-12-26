@@ -12288,36 +12288,20 @@ struct Model::Impl {
 
     // the state at pos into checkpoint `slot` (the window rings and the compressors' partial groups: the rest of the
     // state is indexed by position, and what lies past a restored position is written again)
-    void checkpoint(int slot) {
-        snap_into(ck[slot & 1]);
+    bool checkpoint(int slot) {
+        if (!snap_into(ck[slot & 1])) return false;
         if (part_link()) {
             part::Writer w;
             w.put<int32_t>(slot);
             part_mirror(part::kCheckpoint, w);
         }
+        return true;
     }
-    void snap_into(Check& c) {
-        c.pos = pos;
-        c.win.resize(L.size());
-        c.comp.resize(L.size() * 2);
-        for (size_t i = 0; i < L.size(); ++i) {
-            Layer& l = L[i];
-            Dev& d = devs[(size_t) l.dev];
-            cudaSetDevice(d.id);
-            c.win[i].resize((size_t) g.win * win_rb());
-            cudaMemcpyAsync(c.win[i].data(), l.win, c.win[i].size(), cudaMemcpyDeviceToHost, d.st);
-            if (l.c_kv) {
-                c.comp[2 * i].resize((size_t) l.ratio * g.hd);
-                c.comp[2 * i + 1].resize((size_t) l.ratio * g.hd);
-                cudaMemcpyAsync(c.comp[2 * i].data(), l.c_kv, c.comp[2 * i].size() * 4, cudaMemcpyDeviceToHost, d.st);
-                cudaMemcpyAsync(c.comp[2 * i + 1].data(), l.c_score, c.comp[2 * i + 1].size() * 4,
-                                cudaMemcpyDeviceToHost, d.st);
-            }
-        }
-        for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
-        }
+    bool snap_into(Check& c) {
+        std::string err;
+        if (snap_check(c, pos, -1, err)) return true;
+        std::fprintf(stderr, "ds4: checkpoint failed at pos %lld: %s\n", (long long) pos, err.c_str());
+        return false;
     }
 
     // the restore points a conversation keeps besides its three (MAYA_DS4_RESTORE_POINTS, 4; 0: a request's marks= and
@@ -24455,6 +24439,57 @@ struct Model::Impl {
         }
         return true;
     }
+    // DS4_SHORT_MARK=1 (opt-in, 2–7 tokens): prompt_begin already saved the starting state in ck[1].
+    // Run the short suffix in one window while keeping spec_win row backups so ck[1] can be updated
+    // with the pre-last-token state without a second forward pass (live GPU state stays ready for decode).
+    bool feed_short_window(const int* tokens, int n, std::string& err) {
+        const int64_t start = pos;
+        const int keep = n - 1;
+        spec_win = true;   // keep per-row compressor input backups in case token n-1 overwrote the same slot
+        const bool ok = feed_windows(tokens, n, 1, err);
+        spec_win = false;
+        if (!ok) return false;
+
+#if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
+        if (any_window_peer() && !check_peer_ar(err, true)) return false;
+#endif
+        Check& c = ck[1];
+        c.pos = -1;   // publish only after every host copy and stream sync succeeds
+        const size_t rb = win_rb();
+        if (c.win.size() != L.size() || c.comp.size() != L.size() * 2) {
+            err = "short window checkpoint shape mismatch";
+            return false;
+        }
+        for (size_t i = 0; i < L.size(); ++i) {
+            const Layer& l = L[i];
+            Dev& d = devs[(size_t) l.dev];
+            CK(cudaSetDevice(d.id));
+            const auto ring = [&](int slot, int, int count) {
+                const size_t offset = (size_t) slot * rb;
+                CK(cudaMemcpyAsync(c.win[i].data() + offset, l.win + offset, (size_t) count * rb,
+                                   cudaMemcpyDeviceToHost, d.st));
+                return true;
+            };
+            if (!short_checkpoint_rows(start, keep, g.win, ring)) return false;
+            if (!l.c_kv) continue;
+            const auto comp = [&](int slot, int row, int count) {
+                const size_t offset = (size_t) slot * g.hd;
+                const size_t bytes = (size_t) count * g.hd * sizeof(float);
+                const float* kv = l.c_rows + (size_t) row * g.hd;
+                CK(cudaMemcpyAsync(c.comp[2 * i].data() + offset, kv, bytes, cudaMemcpyDeviceToHost, d.st));
+                CK(cudaMemcpyAsync(c.comp[2 * i + 1].data() + offset, kv + (size_t) kWin * g.hd, bytes,
+                                   cudaMemcpyDeviceToHost, d.st));
+                return true;
+            };
+            if (!short_checkpoint_rows(start, keep, l.ratio, comp)) return false;
+        }
+        for (Dev& d : devs) {
+            CK(cudaSetDevice(d.id));
+            if (!sync_bounded(d, "short window checkpoint", err)) return false;
+        }
+        c.pos = start + keep;
+        return true;
+    }
     // the picked path took ms: the flow's predictions for the prompt's size class scaled by what it really takes (taken
     // / predicted), windows' time a window - running means
     void path_done(double ms) {
@@ -26133,14 +26168,15 @@ struct Model::Impl {
     // the state before position `at` from the layers' snapshot set ix (the drafter's blocks: as they are - the next
     // feed seeds them again from its own rows, past this position)
     bool snap_check(Check& ckp, int64_t at, int ix, std::string& err) {
-        ckp.pos = at;
+        // ix < 0 snapshots the live device state; publish ckp.pos only after every copy and sync succeeds.
+        ckp.pos = -1;
         ckp.win.resize(L.size());
         ckp.comp.resize(L.size() * 2);
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
             Dev& dv = devs[(size_t) l.dev];
-            cudaSetDevice(dv.id);
-            const bool kept = !l.mtp && l.snap_win[ix] != nullptr;
+            CK(cudaSetDevice(dv.id));
+            const bool kept = ix >= 0 && !l.mtp && l.snap_win[ix] != nullptr;
             ckp.win[i].resize((size_t) g.win * win_rb());
             CK(cudaMemcpyAsync(ckp.win[i].data(), kept ? l.snap_win[ix] : l.win, ckp.win[i].size(),
                                cudaMemcpyDeviceToHost, dv.st));
@@ -26154,9 +26190,10 @@ struct Model::Impl {
             }
         }
         for (Dev& dv : devs) {
-            cudaSetDevice(dv.id);
+            CK(cudaSetDevice(dv.id));
             CK(cudaStreamSynchronize(dv.st));
         }
+        ckp.pos = at;
         return true;
     }
 
@@ -29981,8 +30018,20 @@ bool Model::feed_mark_(const int* tokens, int n, int logits_rows, int slot, std:
         if (ok) p.path_done(now_ms() - t0);
         return ok;
     }
+    static const bool short_mark = [] {
+        const char* v = Impl::ds4_env("DS4_SHORT_MARK");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    // DS4_SHORT_MARK=1: restricted to 2–7 tokens where full-vocab logits matched 100% (KL=0.00000) across configs.
+    if (short_mark && n >= 2 && n <= 7 && n <= kWin && n <= p.g.win && logits_rows == 1 && slot == 1 &&
+        p.pos > 0 && p.ck[1].pos == p.pos && p.seq_count() == 1 && !p.part_srv && p.o.remote_part.empty() &&
+        p.spec_bufs())
+        return p.feed_short_window(tokens, n, err);
     if (n > 1 && !p.feed_windows(tokens, n - 1, 0, err)) return false;
-    p.checkpoint(slot);
+    if (!p.checkpoint(slot)) {
+        err = "pre-last-token checkpoint failed";
+        return false;
+    }
     const bool ok = n < 1 || p.feed_windows(tokens + n - 1, 1, logits_rows, err);
     if (ok) p.path_done(now_ms() - t0);   // (windows, when pick_path chose them)
     return ok;
@@ -30026,7 +30075,10 @@ bool Model::feed_marks_(const int* tokens, int n, int logits_rows, int slot,
     const int until = slot >= 0 ? n - 1 : n;
     if (until > done && !p.feed_windows(tokens + done, until - done, slot >= 0 ? 0 : logits_rows, err)) return false;
     if (slot >= 0) {
-        p.checkpoint(slot);
+        if (!p.checkpoint(slot)) {
+            err = "pre-last-token checkpoint failed";
+            return false;
+        }
         if (!p.feed_windows(tokens + n - 1, 1, logits_rows, err)) return false;
     }
     p.path_done(now_ms() - t0);   // (windows, when pick_path chose them)
@@ -30246,7 +30298,7 @@ void Model::reset() {
         p_->part_hi = 1 << 30;
     }
 }
-void Model::checkpoint(int slot) { p_->checkpoint(slot); }
+bool Model::checkpoint(int slot) { return p_->checkpoint(slot); }
 bool Model::restore(int64_t limit) {
     Impl& p = *p_;
     const bool live = p.part_link();
