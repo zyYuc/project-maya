@@ -66,6 +66,22 @@ struct SpecList {
 // like sample_tokens; a sampled request without penalties only (greedy keeps the argmax draft).
 void sample_draft(const float* logits, int n_tokens, int n_vocab, const SamplerParams& p, SpecList* q, int* out,
                   void* stream);
+
+// sample_draft for one row whose vocabulary is split over GPUs.  Each GPU: sample_draft_share, the top_k of its columns
+// [v0, v0 + vn) into its host-mapped slot, seq last.  Then on each GPU: sample_draft_merge waits for the nm (<= 4)
+// slots of seq and draws - the whole row's draft and kept list, bit for bit.  q: nullptr where the list is not needed;
+// E (host-mapped BF16 [n_vocab][R]) and erow: the drawn token's E row copied to the device, or nullptr.
+struct SpecShare {
+    int n = 0;
+    int ids[64];
+    float logit[64];
+    unsigned seq = 0;
+};
+constexpr int kSpecShares = 4;
+void sample_draft_share(const float* logits, int vn, int v0, const SamplerParams& p, SpecShare* slot, unsigned seq,
+                        void* stream);
+void sample_draft_merge(const SpecShare* slots, int nm, unsigned seq, int n_vocab, const SamplerParams& p, SpecList* q,
+                        int* out, const uint16_t* E, uint16_t* erow, int R, void* stream);
 // verify rows: the model's logits (n_tokens, n_vocab), the draft draft[t] drawn from q[t] (same p.seed / p.counter as
 // its sample_draft) -> out[t], distributed as sample_tokens' draw.  A draft q[t] does not hold gets the plain draw.
 // With penalties (p.penalty_last_n > 0) `history` holds each row's tokens as in sample_tokens: p is then the

@@ -172,16 +172,78 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
 /// Philox draw apply after the cut.  `sampler_parity` pins all of it against the host reference.
 // MODE 0 = the draw (sample_tokens, unchanged); 1 = speculative sampling's draft (sample_draft: the draw from the
 // draft block's logits, on a Philox stream of its own, and its kept list in ql[t]); 2 = its verify (sample_verify:
-// the draft draft[t] with probability min(1, p/q), else a draw from max(0, p - q)).  The selection is shared.
+// the draft draft[t] with probability min(1, p/q), else a draw from max(0, p - q)); 3 = a share's selection alone
+// (sample_draft_share).  The selection is shared.
 constexpr uint64_t kSpecDraftKey = 0x5bd1e9955bd1e995ull, kSpecAcceptKey = 0x9e3779b97f4a7c15ull,
                    kSpecResidKey = 0xc2b2ae3d27d4eb4full;
+// a score's ordered bits: larger float -> larger unsigned; NaN below everything (never kept before a number)
+__device__ __forceinline__ unsigned int ordered_bits(float x) {
+    unsigned int b = __float_as_uint(x);
+    if ((b & 0x7fffffffu) > 0x7f800000u) return 0u;
+    if (b == 0x80000000u) b = 0u;   // -0 ties with +0, as the float comparison it replaces
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+// top_p, then min_p over the selection (descending): how many of its k stay
+__device__ __forceinline__ int chain_keep(const float* sel_logit, int k, const SamplerParams& p) {
+    int n_keep = k;
+    float mx = sel_logit[0];
+    for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
+    if (p.top_p < 1.0f) {
+        double sum = 0.0;
+        for (int i = 0; i < k; ++i) sum += exp((double) sel_logit[i] - (double) mx);
+        double cum = 0.0;
+        int cut = k;
+        for (int i = 0; i < k; ++i) {
+            cum += exp((double) sel_logit[i] - (double) mx) / sum;
+            if (cum >= (double) p.top_p) { cut = i + 1; break; }
+        }
+        if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
+        n_keep = cut;
+    }
+    // ---- min_p on top_p's survivors: the descending prefix whose probability is at least `min_p` of the top
+    // token's.  In logit space the threshold is `sel_logit[0] + logf(min_p)` - equivalent to `p >= min_p * p_max`
+    // without the overflow an exp of raw logits risks.  0 disables, and the head itself always survives
+    // (`expf(0) == 1 >= min_p` for min_p in 0..1), so the count never reaches zero.
+    if (p.min_p > 0.0f) {
+        const float thresh = sel_logit[0] + logf(p.min_p);
+        for (int i = 0; i < n_keep; ++i)
+            if (sel_logit[i] < thresh) { n_keep = i; break; }
+    }
+    return n_keep;
+}
+// a draft drawn from the kept list after the temperature; the list and its probabilities in *q
+__device__ __forceinline__ int draw_draft(const int* sel_ids, const float* sel_logit, int n_keep, const SamplerParams& p,
+                                          uint64_t counter, SpecList* q) {
+    const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
+    float smx = sel_logit[0] * inv_t;
+    for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, sel_logit[i] * inv_t);
+    double sum = 0.0;
+    for (int i = 0; i < n_keep; ++i) sum += exp((double) (sel_logit[i] * inv_t) - (double) smx);
+    const float u = philox_uniform(p.seed ^ kSpecDraftKey, counter);
+    if (q != nullptr) q->n = n_keep;
+    double cum = 0.0;
+    int pick = -1;
+    for (int i = 0; i < n_keep; ++i) {
+        const double w = exp((double) (sel_logit[i] * inv_t) - (double) smx) / sum;
+        if (q != nullptr) { q->ids[i] = sel_ids[i]; q->p[i] = w; }
+        cum += w;
+        if (pick < 0 && (double) u < cum) pick = sel_ids[i];
+    }
+    return pick >= 0 ? pick : sel_ids[n_keep - 1];
+}
+struct ShareOut {   // MODE 3's slot
+    SpecShare* slot = nullptr;
+    int v0 = 0;
+    unsigned seq = 0;
+};
 // one block of 1024 threads per row (the launches below): the bound keeps every mode at 64 registers a thread, so a
 // block fits the 64K-register file - unbounded, sm_75 (Turing) compiled the draft mode to 68 and its launch failed
 // ("too many resources requested for launch") wherever the NextN block sat on a Turing card
 template <int MODE>
 __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__ logits, int n_vocab, int n_tokens,
                                const int* __restrict__ history, int history_len, const SamplerParams p,
-                               int* __restrict__ out, SpecList* __restrict__ ql, const int* __restrict__ draft) {
+                               int* __restrict__ out, SpecList* __restrict__ ql, const int* __restrict__ draft,
+                               const ShareOut share) {
     const int t = blockIdx.x;
     if (t >= n_tokens) return;
     const float* l = logits + (size_t) t * n_vocab;
@@ -255,12 +317,7 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
     __shared__ int sh_bin;
     __shared__ unsigned int sh_ncoarse;
     // a score's ordered bits: larger float -> larger unsigned; NaN below everything (never kept before a number)
-    auto ordered = [](float x) -> unsigned int {
-        unsigned int b = __float_as_uint(x);
-        if ((b & 0x7fffffffu) > 0x7f800000u) return 0u;
-        if (b == 0x80000000u) b = 0u;   // -0 ties with +0, as the float comparison it replaces
-        return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
-    };
+    auto ordered = [](float x) -> unsigned int { return ordered_bits(x); };
     auto score = [&](int v) -> float {
         return apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
     };
@@ -405,29 +462,18 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
     // (one thread: the chain is serial and in double precision, which consumer cards run at 1/64 rate - 1024
     // threads computing it redundantly cost more than the whole selection above)
     if (threadIdx.x != 0) return;
-    int n_keep = k;
-    float mx = sel_logit[0];
-    for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
-    if (p.top_p < 1.0f) {
-        double sum = 0.0;
-        for (int i = 0; i < k; ++i) sum += exp((double) sel_logit[i] - (double) mx);
-        double cum = 0.0;
-        int cut = k;
-        for (int i = 0; i < k; ++i) {
-            cum += exp((double) sel_logit[i] - (double) mx) / sum;
-            if (cum >= (double) p.top_p) { cut = i + 1; break; }
-        }
-        if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
-        n_keep = cut;
+    if constexpr (MODE == 3) {   // (one thread writes it all: its fence then covers every store before the seq)
+        SpecShare* sl = share.slot;
+        for (int i = 0; i < k; ++i) { sl->ids[i] = share.v0 + sel_ids[i]; sl->logit[i] = sel_logit[i]; }
+        sl->n = k;
+        __threadfence_system();
+        *(volatile unsigned*) &sl->seq = share.seq;
+        return;
     }
-    // ---- min_p on top_p's survivors: the descending prefix whose probability is at least `min_p` of the top
-    // token's.  In logit space the threshold is `sel_logit[0] + logf(min_p)` - equivalent to `p >= min_p * p_max`
-    // without the overflow an exp of raw logits risks.  0 disables, and the head itself always survives
-    // (`expf(0) == 1 >= min_p` for min_p in 0..1), so the count never reaches zero.
-    if (p.min_p > 0.0f) {
-        const float thresh = sel_logit[0] + logf(p.min_p);
-        for (int i = 0; i < n_keep; ++i)
-            if (sel_logit[i] < thresh) { n_keep = i; break; }
+    const int n_keep = chain_keep(sel_logit, k, p);
+    if constexpr (MODE == 1) {
+        out[t] = draw_draft(sel_ids, sel_logit, n_keep, p, p.counter + (uint64_t) t, ql + t);
+        return;
     }
     // temperature only: the penalties were applied once, before the selection (issue #53: they were applied a
     // second time here, after the temperature scaling - llama.cpp's chain has one penalties stage)
@@ -458,12 +504,7 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
             }
             return pick;
         };
-        if constexpr (MODE == 1) {
-            SpecList* q = ql + t;
-            q->n = n_keep;
-            for (int i = 0; i < n_keep; ++i) { q->ids[i] = sel_ids[i]; q->p[i] = w[i]; }
-            out[t] = draw(philox_uniform(p.seed ^ kSpecDraftKey, p.counter + (uint64_t) t));
-        } else {
+        {
             const SpecList* q = ql + t;
             const int d = draft[t];
             const int qn = q->n < KMAX ? q->n : KMAX;
@@ -507,6 +548,48 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
     }
 }
 
+// every share's top_k of this step -> the whole row's (the composite key again), then sample_draft's chain and draw
+__global__ void __launch_bounds__(256) draft_merge_kernel(const SpecShare* __restrict__ slots, int nm, unsigned seq,
+                                                          int n_vocab, const SamplerParams p, SpecList* __restrict__ q,
+                                                          int* __restrict__ out, const uint16_t* __restrict__ E,
+                                                          uint16_t* __restrict__ erow, int R) {
+    constexpr int KMAX = 64;
+    __shared__ int cn[kSpecShares], cid[kSpecShares * KMAX], sel_ids[KMAX], pick;
+    __shared__ float cl[kSpecShares * KMAX], sel_logit[KMAX];
+    const int i = threadIdx.x, m = i / KMAX, j = i % KMAX;
+    if (i < nm) {
+        while ((int) (*(volatile const unsigned*) &slots[i].seq - seq) < 0) {}
+        cn[i] = *(volatile const int*) &slots[i].n;
+    }
+    __syncthreads();
+    if (m < nm && j < cn[m]) {
+        cid[i] = *(volatile const int*) &slots[m].ids[j];
+        cl[i] = *(volatile const float*) &slots[m].logit[j];
+    }
+    __syncthreads();
+    int k = (p.top_k > 0 && p.top_k < KMAX) ? p.top_k : KMAX;
+    if (k > n_vocab) k = n_vocab;
+    if (m < nm && j < cn[m]) {
+        const unsigned int ui = ordered_bits(cl[i]);
+        int r = 0;
+        for (int a = 0; a < nm; ++a)
+            for (int b = 0; b < cn[a]; ++b) {
+                const int c = a * KMAX + b;
+                const unsigned int uj = ordered_bits(cl[c]);
+                r += uj > ui || (uj == ui && cid[c] < cid[i]);
+            }
+        if (r < k) { sel_ids[r] = cid[i]; sel_logit[r] = cl[i]; }
+    }
+    __syncthreads();
+    if (i == 0) {
+        pick = draw_draft(sel_ids, sel_logit, chain_keep(sel_logit, k, p), p, p.counter, q);
+        *out = pick;
+    }
+    __syncthreads();
+    if (erow != nullptr)
+        for (int e = i; e < R; e += blockDim.x) erow[e] = E[(size_t) pick * R + e];
+}
+
 }  // namespace
 
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
@@ -529,7 +612,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         // The same block-per-token shape: the selection's k argmax rounds reduce inside the block.  See
         // `sampler_kernel`'s header for what the old one-thread-per-token launch cost.
         sampler_kernel<0><<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
-            logits, n_vocab, n_tokens, history, history_len, p, out, nullptr, nullptr);
+            logits, n_vocab, n_tokens, history, history_len, p, out, nullptr, nullptr, ShareOut{});
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -564,8 +647,30 @@ void sample_draft(const float* logits, int n_tokens, int n_vocab, const SamplerP
     if (n_tokens <= 0) return;
     spec_check("sample_draft", n_tokens, n_vocab, p);
     sampler_kernel<1><<<(unsigned) n_tokens, 1024, 0, (cudaStream_t) stream>>>(logits, n_vocab, n_tokens, nullptr, 0,
-                                                                                p, out, q, nullptr);
+                                                                                p, out, q, nullptr, ShareOut{});
     spec_launched("sample_draft", stream);
+}
+
+void sample_draft_share(const float* logits, int vn, int v0, const SamplerParams& p, SpecShare* slot, unsigned seq,
+                        void* stream) {
+    spec_check("sample_draft_share", 1, vn, p);
+    ShareOut so;
+    so.slot = slot;
+    so.v0 = v0;
+    so.seq = seq;
+    sampler_kernel<3><<<1u, 1024, 0, (cudaStream_t) stream>>>(logits, vn, 1, nullptr, 0, p, nullptr, nullptr, nullptr, so);
+    spec_launched("sample_draft_share", stream);
+}
+
+void sample_draft_merge(const SpecShare* slots, int nm, unsigned seq, int n_vocab, const SamplerParams& p, SpecList* q,
+                        int* out, const uint16_t* E, uint16_t* erow, int R, void* stream) {
+    spec_check("sample_draft_merge", 1, n_vocab, p);
+    if (nm < 1 || nm > kSpecShares) {
+        std::fprintf(stderr, "sample_draft_merge: %d shares (1 .. %d)\n", nm, kSpecShares);
+        std::exit(1);
+    }
+    draft_merge_kernel<<<1u, 256, 0, (cudaStream_t) stream>>>(slots, nm, seq, n_vocab, p, q, out, E, erow, R);
+    spec_launched("sample_draft_merge", stream);
 }
 
 void sample_verify(const float* logits, int n_tokens, int n_vocab, const SamplerParams& p, const SpecList* q,
@@ -576,7 +681,7 @@ void sample_verify(const float* logits, int n_tokens, int n_vocab, const Sampler
     const unsigned shmem = pen ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned) : 0;   // the penalty bitmap
     sampler_kernel<2><<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
         logits, n_vocab, n_tokens, pen ? history : nullptr, pen ? history_len : 0, p, out, const_cast<SpecList*>(q),
-        draft);
+        draft, ShareOut{});
     spec_launched("sample_verify", stream);
 }
 

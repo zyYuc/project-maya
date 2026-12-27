@@ -10,6 +10,7 @@
 // pass against either order.
 #include "maya/kernels/sampler.hpp"
 
+#include <cstdint>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -844,6 +845,66 @@ int main(int argc, char** argv) {
         std::printf("  sampler draw counter segmentation/repeat: %s\n", valid ? "PASS" : "FAIL");
         bad += !valid;
         cudaFree(input); cudaFree(output);
+    }
+
+    // sample_draft_share + sample_draft_merge against sample_draft: the same token and kept list, bit for bit
+    {
+        constexpr int V = 129280, R = 256;
+        float* d_l = nullptr;
+        int* d_t = nullptr;
+        uint16_t *h_E = nullptr, *d_e = nullptr;
+        maya::kernels::SpecList* d_q = nullptr;
+        maya::kernels::SpecShare* slots = nullptr;
+        check(cudaMalloc(&d_l, V * sizeof(float)), "share logits");
+        check(cudaMalloc(&d_t, 2 * sizeof(int)), "share tokens");
+        check(cudaMalloc(&d_e, R * sizeof(uint16_t)), "share row");
+        check(cudaMalloc(&d_q, 2 * sizeof(maya::kernels::SpecList)), "share lists");
+        check(cudaHostAlloc((void**) &h_E, (size_t) V * R * sizeof(uint16_t), cudaHostAllocMapped), "share table");
+        check(cudaHostAlloc((void**) &slots, 4 * sizeof(maya::kernels::SpecShare), cudaHostAllocMapped), "share slots");
+        std::memset((void*) slots, 0, 4 * sizeof(maya::kernels::SpecShare));
+        for (size_t i = 0; i < (size_t) V * R; ++i) h_E[i] = (uint16_t) (i * 2654435761u >> 11);
+        std::mt19937 rng(11);
+        int cases = 0, wrong = 0;
+        unsigned seq = 0;
+        std::vector<float> l((size_t) V);
+        for (int kind = 0; kind < 5; ++kind)
+            for (const int nm : {1, 2, 3})
+                for (const int top_k : {0, 1, 20, 64})
+                    for (const float top_p : {1.0f, 0.95f, 0.3f})
+                        for (const float min_p : {0.0f, 0.05f}) {
+                            std::normal_distribution<float> g(0.0f, kind == 1 ? 6.0f : 2.0f);
+                            for (float& x : l) x = g(rng);
+                            if (kind == 2) for (float& x : l) x = std::round(x);          // ties across the shares
+                            if (kind == 3) for (float& x : l) x = 0.0f;                   // flat: the radix path
+                            if (kind == 4) { l[V / 2 - 1] = l[V / 2] = l[V / 2 + 1] = 40.0f; l[7] = NAN; l[V - 1] = -INFINITY; }
+                            check(cudaMemcpy(d_l, l.data(), V * sizeof(float), cudaMemcpyHostToDevice), "share upload");
+                            maya::kernels::SamplerParams p;
+                            p.temperature = cases % 2 ? 0.7f : 1.0f;
+                            p.top_k = top_k; p.top_p = top_p; p.min_p = min_p; p.seed = 99; p.counter = (uint64_t) cases * 17;
+                            maya::kernels::sample_draft(d_l, 1, V, p, d_q, d_t, nullptr);
+                            ++seq;
+                            const int per = V / 128 / nm * 128;
+                            for (int m = 0; m < nm; ++m)
+                                maya::kernels::sample_draft_share(d_l + (size_t) m * per, m + 1 < nm ? per : V - m * per, m * per,
+                                                                  p, slots + m, seq, nullptr);
+                            maya::kernels::sample_draft_merge(slots, nm, seq, V, p, d_q + 1, d_t + 1, h_E, d_e, R, nullptr);
+                            maya::kernels::SpecList q[2];
+                            int tok[2];
+                            std::vector<uint16_t> e(R);
+                            check(cudaMemcpy(q, d_q, sizeof q, cudaMemcpyDeviceToHost), "share lists back");
+                            check(cudaMemcpy(tok, d_t, sizeof tok, cudaMemcpyDeviceToHost), "share tokens back");
+                            check(cudaMemcpy(e.data(), d_e, R * sizeof(uint16_t), cudaMemcpyDeviceToHost), "share row back");
+                            const bool same = tok[0] == tok[1] && q[0].n == q[1].n && q[0].n >= 1 && q[0].n <= 64 &&
+                                              std::memcmp(q[0].ids, q[1].ids, (size_t) q[0].n * sizeof(int)) == 0 &&
+                                              std::memcmp(q[0].p, q[1].p, (size_t) q[0].n * sizeof(double)) == 0 &&
+                                              std::memcmp(e.data(), h_E + (size_t) tok[0] * R, R * sizeof(uint16_t)) == 0;
+                            wrong += !same;
+                            ++cases;
+                        }
+        std::printf("  %-34s %s (%d of %d cases differ)\n", "draft over shares, bit for bit", wrong ? "*** WRONG ***" : "matches",
+                    wrong, cases);
+        bad += wrong;
+        cudaFree(d_l); cudaFree(d_t); cudaFree(d_e); cudaFree(d_q); cudaFreeHost(h_E); cudaFreeHost(slots);
     }
 
     std::printf("\nsampler: %d failures\n", bad);

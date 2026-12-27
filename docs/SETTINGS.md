@@ -1969,6 +1969,7 @@ room. A request's log then says how many of the drafter's picks took the CPU lan
 | --- | --- | --- |
 | `MAYA_DS4_DRAFT_DEV` | off (every block on the lead) | the member each DSpark block runs on: one number for every block, or one a block (`1,0,0`: block 0 on member 1, the others on the lead); 0 is the lead |
 | `MAYA_DS4_DRAFT_VRAM` | off (placed as above) | the most VRAM experts each DSpark block keeps, its profile's hottest: one number for every block, or one a block (`96,48,32`); 0 .. a block's experts (128) |
+| `MAYA_DS4_MK_SPLIT_SAMPLE` | off (the lead gathers the whole rows) | 1: with a head group of two to four and drawn drafts (`DS4_DSPARK_SAMPLE=1`), each member selects the top 64 of its share of the vocabulary and the draft is drawn from the merged list - the same drafts and probabilities, bit for bit, without the gather |
 
 `MAYA_DS4_MARKOV_Q8=1` keeps the drafter's markov head (its F16 bias over the vocabulary, about 66 MB, read in full by
 every drafted token) as Q8_0 blocks instead, rounded from the pack as it loads (the pack is not changed): half the

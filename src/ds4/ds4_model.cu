@@ -1477,6 +1477,9 @@ struct Model::Impl {
     uint16_t* h_mk_embed = nullptr;
     unsigned* mk_slots = nullptr;
     unsigned mk_seq = 0;
+    // DS4_MK_SPLIT_SAMPLE=1 (opt-in): drawn drafts (DS4_DSPARK_SAMPLE) over the group too - each member the top 64 of
+    // its share, merged and drawn on each - in place of the lead's gathered rows.  The same drafts, bit for bit
+    maya::kernels::SpecShare* mk_shares = nullptr;
     int d_dev = 0;                    // the drafter's first block's device
     std::vector<int> draft_dev;       // DS4_DRAFT_DEV: each block's member of the drafter's group (draft_devs; empty: the lead)
     std::vector<int> draft_vram;      // DS4_DRAFT_VRAM: each block's VRAM experts at most (draft_caps; empty: all)
@@ -5584,6 +5587,11 @@ struct Model::Impl {
                 !hmap(mk_slots, (size_t) kWin * head_nm() * 4, err)) {
                 if (err.empty()) err = "the markov embed: read failed";
                 return false;
+            }
+            const char* ms = ds4_env("DS4_MK_SPLIT_SAMPLE");
+            if (ms != nullptr && std::atoi(ms) != 0 && head_nm() <= maya::kernels::kSpecShares) {
+                if (!hmap(mk_shares, (size_t) kWin * head_nm(), err)) return false;
+                std::fprintf(stderr, "ds4: drawn drafts over the head group's %d members (DS4_MK_SPLIT_SAMPLE=1)\n", head_nm());
             }
             devs[(size_t) head_dev].mk_ints = d_ints;   // (the lead's drafted tokens: where the confidence head reads them)
             mk_split = true;
@@ -21227,7 +21235,7 @@ struct Model::Impl {
         }
         // the drafter's final norm and the trunk's head, on every member of the head group (the others' shares first)
         const std::vector<int>& hg = groups[(size_t) hd.grp].mem;
-        const bool mk = mk_split && !drafts_q;   // (sampled drafts: the lead's whole rows, gathered)
+        const bool mk = mk_split && (!drafts_q || mk_shares != nullptr);   // (else the lead's whole rows, gathered)
         // (lazy: a head alone on its device; conf t reads x_t and draft t-1 only, and every row of the head, the markov
         //  steps and the confidence head is its own sum - a row computed later is the same bits; only with a cut that
         //  can stop it early - a caller without one, --parallel's and --spec-eval's, keeps the one pass and one wait)
@@ -21323,6 +21331,14 @@ struct Model::Impl {
                     float* row = m == 0 ? hd.logits + (size_t) i * V : e.logits_part + (size_t) i * e.mk_vn;
                     if (markov_q8) markov_share_q8(row, e.mk_share_q8, e.mk_erow, e.mk_vn, R, e.st);
                     else markov_share(row, e.mk_share, e.mk_erow, e.mk_vn, R, e.st);
+                    if (drafts_q) {
+                        sp.counter = dq_counter + (uint64_t) i;
+                        maya::kernels::sample_draft_share(row, e.mk_vn, e.mk_v0, sp, mk_shares + (size_t) i * nm + m, seq, e.st);
+                        maya::kernels::sample_draft_merge(mk_shares + (size_t) i * nm, nm, seq, V, sp,
+                                                          m == 0 ? d_specq + i : nullptr, e.mk_ints + i + 1, h_mk_embed,
+                                                          e.mk_erow, R, e.st);
+                        continue;
+                    }
                     argmax_share(row, e.mk_vn, e.mk_v0, mk_slots + ((size_t) i * nm + m) * 4, seq, e.st);
                     markov_pick(mk_slots + (size_t) i * nm * 4, nm, seq, e.mk_ints + i + 1, h_mk_embed, e.mk_erow, R,
                                 e.st);

@@ -180,7 +180,7 @@ inline constexpr std::string_view kKnownEnvNames[] = {
     "DS4_LT", "DS4_LT_F16",
     "DS4_LT_STORE", "DS4_LT_VERBOSE",
     "DS4_MARKOV_Q8", "DS4_MARKS_DUMP",
-    "DS4_MARKS_INSIDE", "DS4_MK_SPLIT",
+    "DS4_MARKS_INSIDE", "DS4_MK_SPLIT", "DS4_MK_SPLIT_SAMPLE",
     "DS4_MODEL", "DS4_MOE_LATE_PART",
     "DS4_MOE_TOKEN", "DS4_MULTI_ATTN",
     "DS4_MX_FAST_FMA", "DS4_MX_FMA_UNGUARDED",
