@@ -88,6 +88,7 @@
 #include <atomic>
 #include <chrono>
 #include <cctype>
+#include <cerrno>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -1655,6 +1656,7 @@ struct Model::Impl {
     // the CPU lane's experts read in place from the model's files (one part, the files' layout; the page cache keeps
     // what fits) instead of copied into RAM, and how much of them the load reads ahead (the most-routed first)
     bool file_experts = false;
+    bool read_slice = false;
     uint64_t warm_bytes = 0;
     // DS4_TP_GGUF_UNEVEN=1: a GGUF group's members take its experts' FFN in whole blocks of tp_blk values, as even as
     // they go (splitb, the odd blocks going round the members layer by layer) instead of only even shares
@@ -5898,6 +5900,8 @@ struct Model::Impl {
             } else if (o.verbose)
                 std::fprintf(stderr, "ds4: CPU lane's experts pinned in %.1f s\n", (now_ms() - tr) / 1000.0);
             if (file_experts) {   // in place: each device's staging for its ring, and its readers (DS4_READERS, 8)
+                const char* slice_env = ds4_env("DS4_READ_SLICE");
+                read_slice = slice_env != nullptr && std::strcmp(slice_env, "1") == 0;
                 size_t mr = 0;
                 for (const Layer& l : L)
                     if (!l.mtp) {
@@ -7179,6 +7183,7 @@ struct Model::Impl {
         // (DS4_FLOW_STATS) the copied experts by how many of the chunk's rows (token picks) each serves: 1, 2, 3-4,
         // 5-8, 9-16, 17-32, 33-64, 65+ - how much of the link a light expert takes for little work
         size_t rows_hist[8] = {};
+        bool slice_reported = false;
         static int rows_bucket(int n) {
             int b = 0;
             while (b < 7 && n > (1 << b)) ++b;
@@ -7438,12 +7443,76 @@ struct Model::Impl {
                 sb = c.stage + (size_t) half * (c.ring_n / P) * c.stage_stride;
                 for (int i = 0; i < bt.n; ++i) pool[(size_t) i] = x3_pool(l0, l0.host_list[(size_t) (bt.j0 + i)]);
                 std::atomic<bool> bad{false};
-                c.readers->run(bt.n, [&](int i) {
-                    if (!picked(i)) return;   // (DS4_SKIP_UNPICKED: an expert no token routed to)
-                    if (!stage_streamed(l0, mi, l0.host_list[(size_t) (bt.j0 + i)], sb + (size_t) i * c.stage_stride,
-                                        pool[(size_t) i]))
-                        bad.store(true);
-                });
+                if (read_slice && l0.lay.fmt != gg::kFmtMXFP4 && bt.n > 0) {
+                    constexpr uint64_t slice_bytes = 1ull << 20;
+                    int slices = 1;
+                    for (int index = 0; index < bt.n; ++index) {
+                        if (!picked(index) || pool[(size_t) index] != nullptr) continue;
+                        const size_t expert = (size_t) l0.host_list[(size_t) (bt.j0 + index)];
+                        if (expert >= l0.region_bytes.size() || expert >= l0.region_file.size() ||
+                            expert >= l0.region_off.size() || expert >= l0.esplit.size()) {
+                            err = "missing EXL3 region for layer " + std::to_string(l0.il);
+                            return false;
+                        }
+                        const uint64_t bytes = l0.region_bytes[expert];
+                        if (bytes == 0 || bytes > c.stage_stride) {
+                            err = "invalid EXL3 staging size for layer " + std::to_string(l0.il);
+                            return false;
+                        }
+                        if (l0.esplit[expert]) continue;
+                        const size_t file = (size_t) l0.region_file[expert];
+                        const uint64_t offset = l0.region_off[expert];
+                        if (file >= pk.fds.size() || pk.fds[file] == os::kBadFd || file >= pk.maps.size() ||
+                            pk.maps[file].first == nullptr || offset > pk.maps[file].second ||
+                            bytes > pk.maps[file].second - offset || offset > (uint64_t) INT64_MAX ||
+                            bytes - 1 > (uint64_t) INT64_MAX - offset) {
+                            err = "invalid EXL3 file range for layer " + std::to_string(l0.il) +
+                                  " expert " + std::to_string(expert);
+                            return false;
+                        }
+                        const uint64_t count = 1 + (bytes - 1) / slice_bytes;
+                        if (count > (uint64_t) (INT_MAX / bt.n)) {
+                            err = "too many EXL3 read slices";
+                            return false;
+                        }
+                        slices = std::max(slices, (int) count);
+                    }
+                    c.readers->run(bt.n * slices, [&](int task) {
+                        const int index = task / slices;
+                        if (!picked(index) || bad.load(std::memory_order_relaxed)) return;
+                        const int expert = l0.host_list[(size_t) (bt.j0 + index)];
+                        const size_t key = (size_t) expert;
+                        const uint64_t start = (uint64_t) (task % slices) * slice_bytes;
+                        uint8_t* dest = sb + (size_t) index * c.stage_stride;
+                        const uint8_t* source = pool[(size_t) index];
+                        if (source != nullptr) {
+                            if (start == 0 && !stage_streamed(l0, mi, expert, dest, source)) bad.store(true);
+                        } else if (l0.esplit[key]) {
+                            if (start == 0 && !read_split(l0, expert, dest)) bad.store(true);
+                        } else if (start < l0.region_bytes[key]) {
+                            const uint64_t length = std::min(slice_bytes, l0.region_bytes[key] - start);
+                            for (;;) {
+                                errno = 0;
+                                if (pk.read_at(l0.region_file[key], l0.region_off[key] + start, length, dest + start))
+                                    break;
+                                if (errno == EINTR) continue;
+                                bad.store(true);
+                                break;
+                            }
+                        }
+                    });
+                    if (slices > 1 && !bad.load() && !S.slice_reported) {
+                        std::fprintf(stderr, "ds4 prompt batches: DS4_READ_SLICE hit\n");
+                        S.slice_reported = true;
+                    }
+                } else {
+                    c.readers->run(bt.n, [&](int i) {
+                        if (!picked(i)) return;   // (DS4_SKIP_UNPICKED: an expert no token routed to)
+                        if (!stage_streamed(l0, mi, l0.host_list[(size_t) (bt.j0 + i)], sb + (size_t) i * c.stage_stride,
+                                            pool[(size_t) i]))
+                            bad.store(true);
+                    });
+                }
                 if (bad.load()) {
                     err = "reading layer " + std::to_string(l0.il) + "'s experts from the model's files failed";
                     return false;

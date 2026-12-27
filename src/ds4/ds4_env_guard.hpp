@@ -219,6 +219,7 @@ inline constexpr std::string_view kKnownEnvNames[] = {
     "DS4_READERS", "DS4_READ_ORDER",
     "DS4_READ_PIECE", "DS4_READ_PROF",
     "DS4_READ_ROUNDS", "DS4_READ_SHARE",
+    "DS4_READ_SLICE",
     "DS4_READ_SLOTS", "DS4_RECENT",
     "DS4_RECENT_FILLS", "DS4_RECENT_FIT",
     "DS4_RECENT_NEED", "DS4_RECENT_WIN",
