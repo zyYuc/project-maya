@@ -252,7 +252,7 @@ inline constexpr std::string_view kKnownEnvNames[] = {
     "DS4_SKIP_UNPICKED_ROWS", "DS4_SLOT_CAP",
     "DS4_SLOT_DAYS", "DS4_SLOT_DIR",
     "DS4_SLOT_GB", "DS4_SLOT_KEEP",
-    "DS4_SLOT_MIN", "DS4_SLOT_RAM_GB",
+    "DS4_SLOT_MIN", "DS4_SLOT_PREFAULT", "DS4_SLOT_RAM_GB",
     "DS4_SPEC_HEAD", "DS4_SPEC_Q",
     "DS4_SPEC_WASTE", "DS4_SPLIT",
     "DS4_STORE_AHEAD", "DS4_STORE_FLOOR_GB",

@@ -23,6 +23,7 @@
 #include "ds4_draft_placement.hpp"
 #include "ds4_draft_vram.hpp"
 #include "ds4_embedding_f16.hpp"
+#include "ds4_slot_prefault.hpp"
 
 #include "ds4_gguf.cuh"
 #if defined(MAYA_USE_HIP)
@@ -12646,7 +12647,9 @@ struct Model::Impl {
             }
         }
         const std::string id = slot_identity();
-        out.assign(slot_bytes(pics.size()), 0);
+        const size_t bytes = slot_bytes(pics.size());
+        slot_prefault::prepare(out, bytes, slot_prefault::configured_threads());
+        out.assign(bytes, 0);
         uint8_t* p = out.data();
         size_t off = 0;
         const auto put = [&](const void* s, size_t b) {
