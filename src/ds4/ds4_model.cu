@@ -1657,6 +1657,59 @@ struct Model::Impl {
     // what fits) instead of copied into RAM, and how much of them the load reads ahead (the most-routed first)
     bool file_experts = false;
     bool read_slice = false;
+    bool read_tp_share = false;
+    uint64_t read_slice_bytes = 1ull << 20;
+    struct TpReadShare {
+        std::mutex mu;
+        std::condition_variable cv;
+        int64_t ready_cp[Chunk::kParts] = {-1, -1, -1, -1};
+        int64_t c1_done_cp[Chunk::kParts] = {-1, -1, -1, -1};
+        bool aborted = false;
+        bool active = false;
+        int dev0 = -1, dev1 = -1;
+        void reset(bool on, int d0, int d1) {
+            std::lock_guard<std::mutex> lk(mu);
+            active = on;
+            aborted = false;
+            dev0 = d0;
+            dev1 = d1;
+            for (int i = 0; i < Chunk::kParts; ++i) {
+                ready_cp[i] = -1;
+                c1_done_cp[i] = -1;
+            }
+        }
+        void abort() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                aborted = true;
+            }
+            cv.notify_all();
+        }
+        bool wait_ready(int half, int64_t cp) {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return aborted || ready_cp[half] >= cp; });
+            return !aborted;
+        }
+        bool wait_c1_done(int half, int64_t need_cp) {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return aborted || c1_done_cp[half] >= need_cp; });
+            return !aborted;
+        }
+        void publish_ready(int half, int64_t cp) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (cp > ready_cp[half]) ready_cp[half] = cp;
+            }
+            cv.notify_all();
+        }
+        void publish_c1_done(int half, int64_t cp) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (cp > c1_done_cp[half]) c1_done_cp[half] = cp;
+            }
+            cv.notify_all();
+        }
+    } tp_share;
     uint64_t warm_bytes = 0;
     // DS4_TP_GGUF_UNEVEN=1: a GGUF group's members take its experts' FFN in whole blocks of tp_blk values, as even as
     // they go (splitb, the odd blocks going round the members layer by layer) instead of only even shares
@@ -1848,12 +1901,29 @@ struct Model::Impl {
         const Layer* L0 = nullptr;
         Chunk* c = nullptr;
         std::vector<LaneEnt> ents;
+        std::vector<int> cold_exps;
     };
     std::mutex cl_mu;
     std::condition_variable cl_cv, cl_done_cv;
     std::thread cl_thr;
     bool cl_stop = false;
     std::deque<CpuLightJob> cl_q;
+    struct ClPfTask {
+        int file = -1;
+        uint64_t off = 0;
+        uint64_t len = 0;
+    };
+    static constexpr int kClPfThreads = 4;
+    std::mutex cl_pf_mu;
+    std::condition_variable cl_pf_cv, cl_pf_done_cv;
+    std::array<std::thread, kClPfThreads> cl_pf_thr;
+    bool cl_pf_started = false;
+    bool cl_pf_stop = false;
+    uint64_t cl_pf_gen = 0;
+    int cl_pf_active = 0;
+    std::vector<ClPfTask> cl_pf_tasks;
+    std::atomic<size_t> cl_pf_next{0};
+    std::atomic<bool> cl_pf_abort{false};
     // the state
     int64_t pos = 0;
     std::vector<int32_t> toks, ctoks;
@@ -2903,6 +2973,14 @@ struct Model::Impl {
         }
         cl_cv.notify_all();
         if (cl_thr.joinable()) cl_thr.join();
+        {
+            std::lock_guard<std::mutex> lk(cl_pf_mu);
+            cl_pf_stop = true;
+            cl_pf_abort.store(true, std::memory_order_release);
+        }
+        cl_pf_cv.notify_all();
+        for (std::thread& t : cl_pf_thr)
+            if (t.joinable()) t.join();
         if (rf_pre.joinable()) rf_pre.join();
         blas_skip.store(true);
         if (blas_th.joinable()) blas_th.join();   // (it uses the cuBLAS handles destroyed below)
@@ -5902,6 +5980,13 @@ struct Model::Impl {
             if (file_experts) {   // in place: each device's staging for its ring, and its readers (DS4_READERS, 8)
                 const char* slice_env = ds4_env("DS4_READ_SLICE");
                 read_slice = slice_env != nullptr && std::strcmp(slice_env, "1") == 0;
+                const char* share_env = ds4_env("DS4_READ_TP_SHARE");
+                read_tp_share = read_slice && share_env != nullptr && std::strcmp(share_env, "1") == 0;
+                const char* slice_kb_env = ds4_env("DS4_READ_SLICE_KB");
+                if (slice_kb_env != nullptr && slice_kb_env[0] != '\0') {
+                    const int kb = std::max(64, std::min(4096, std::atoi(slice_kb_env)));
+                    read_slice_bytes = (uint64_t) kb << 10;
+                }
                 size_t mr = 0;
                 for (const Layer& l : L)
                     if (!l.mtp) {
@@ -7184,6 +7269,7 @@ struct Model::Impl {
         // 5-8, 9-16, 17-32, 33-64, 65+ - how much of the link a light expert takes for little work
         size_t rows_hist[8] = {};
         bool slice_reported = false;
+        bool tp_share_reported = false;
         static int rows_bucket(int n) {
             int b = 0;
             while (b < 7 && n > (1 << b)) ++b;
@@ -7438,70 +7524,140 @@ struct Model::Impl {
                 staged = stage_needed(l0, l0.host_list[(size_t) (bt.j0 + i)]);
             // (DS4_FLOW_HELPER, EXL3: each item's source decided once - its staging and its copy must agree)
             std::vector<const uint8_t*> pool((size_t) bt.n, nullptr);
+            const bool use_tp_share = tp_share.active && l0.nm == 2 && l0.lay.fmt != gg::kFmtMXFP4 &&
+                                      (di == tp_share.dev0 || di == tp_share.dev1);
+            Chunk* c0_share = use_tp_share ? chunks[(size_t) tp_share.dev0].get() : nullptr;
+            Chunk* c1_share = use_tp_share ? chunks[(size_t) tp_share.dev1].get() : nullptr;
+            uint8_t* c0_sb = use_tp_share ? c0_share->stage + (size_t) half * (c0_share->ring_n / P) * c0_share->stage_stride
+                                          : nullptr;
+            std::vector<char> shared_disk;
+            bool has_disk = false;
             if (c.stage != nullptr && staged) {
                 if (S.cp >= (size_t) P) CK(cudaEventSynchronize(c.filled[half]));   // (its last batch's copies out)
                 sb = c.stage + (size_t) half * (c.ring_n / P) * c.stage_stride;
                 for (int i = 0; i < bt.n; ++i) pool[(size_t) i] = x3_pool(l0, l0.host_list[(size_t) (bt.j0 + i)]);
                 std::atomic<bool> bad{false};
                 if (read_slice && l0.lay.fmt != gg::kFmtMXFP4 && bt.n > 0) {
-                    constexpr uint64_t slice_bytes = 1ull << 20;
-                    int slices = 1;
+                    const uint64_t slice_bytes = read_slice_bytes;
+                    struct SliceTask {
+                        int index;
+                        uint64_t start;
+                        uint64_t length;
+                        bool single;
+                        bool is_disk;
+                    };
+                    std::vector<SliceTask> tasks;
+                    tasks.reserve((size_t) bt.n * 4);
+                    if (use_tp_share) shared_disk.assign((size_t) bt.n, 0);
+                    bool any_sliced = false;
                     for (int index = 0; index < bt.n; ++index) {
-                        if (!picked(index) || pool[(size_t) index] != nullptr) continue;
+                        if (!picked(index)) continue;
+                        if (pool[(size_t) index] != nullptr) {
+                            tasks.push_back({index, 0, 0, true, false});
+                            continue;
+                        }
                         const size_t expert = (size_t) l0.host_list[(size_t) (bt.j0 + index)];
                         if (expert >= l0.region_bytes.size() || expert >= l0.region_file.size() ||
                             expert >= l0.region_off.size() || expert >= l0.esplit.size()) {
+                            if (use_tp_share) tp_share.abort();
                             err = "missing EXL3 region for layer " + std::to_string(l0.il);
                             return false;
                         }
                         const uint64_t bytes = l0.region_bytes[expert];
                         if (bytes == 0 || bytes > c.stage_stride) {
+                            if (use_tp_share) tp_share.abort();
                             err = "invalid EXL3 staging size for layer " + std::to_string(l0.il);
                             return false;
                         }
-                        if (l0.esplit[expert]) continue;
+                        if (l0.esplit[expert]) {
+                            tasks.push_back({index, 0, 0, true, false});
+                            continue;
+                        }
                         const size_t file = (size_t) l0.region_file[expert];
                         const uint64_t offset = l0.region_off[expert];
                         if (file >= pk.fds.size() || pk.fds[file] == os::kBadFd || file >= pk.maps.size() ||
                             pk.maps[file].first == nullptr || offset > pk.maps[file].second ||
                             bytes > pk.maps[file].second - offset || offset > (uint64_t) INT64_MAX ||
                             bytes - 1 > (uint64_t) INT64_MAX - offset) {
+                            if (use_tp_share) tp_share.abort();
                             err = "invalid EXL3 file range for layer " + std::to_string(l0.il) +
                                   " expert " + std::to_string(expert);
                             return false;
                         }
-                        const uint64_t count = 1 + (bytes - 1) / slice_bytes;
-                        if (count > (uint64_t) (INT_MAX / bt.n)) {
-                            err = "too many EXL3 read slices";
+                        if (use_tp_share) {
+                            shared_disk[(size_t) index] = 1;
+                            has_disk = true;
+                        }
+                        if (use_tp_share && mi == 1) continue;   // (mi==0 reads continuous disk EXL3 into c0_sb)
+                        if (bytes > slice_bytes) any_sliced = true;
+                        for (uint64_t start = 0; start < bytes; start += slice_bytes) {
+                            const uint64_t length = std::min(slice_bytes, bytes - start);
+                            tasks.push_back({index, start, length, false, true});
+                        }
+                    }
+                    if (use_tp_share && mi == 0 && has_disk && S.cp >= (size_t) P) {
+                        if (!tp_share.wait_c1_done(half, (int64_t) (S.cp - P))) {
+                            err = "DS4_READ_TP_SHARE aborted waiting for peer staging";
                             return false;
                         }
-                        slices = std::max(slices, (int) count);
-                    }
-                    c.readers->run(bt.n * slices, [&](int task) {
-                        const int index = task / slices;
-                        if (!picked(index) || bad.load(std::memory_order_relaxed)) return;
-                        const int expert = l0.host_list[(size_t) (bt.j0 + index)];
-                        const size_t key = (size_t) expert;
-                        const uint64_t start = (uint64_t) (task % slices) * slice_bytes;
-                        uint8_t* dest = sb + (size_t) index * c.stage_stride;
-                        const uint8_t* source = pool[(size_t) index];
-                        if (source != nullptr) {
-                            if (start == 0 && !stage_streamed(l0, mi, expert, dest, source)) bad.store(true);
-                        } else if (l0.esplit[key]) {
-                            if (start == 0 && !read_split(l0, expert, dest)) bad.store(true);
-                        } else if (start < l0.region_bytes[key]) {
-                            const uint64_t length = std::min(slice_bytes, l0.region_bytes[key] - start);
-                            for (;;) {
-                                errno = 0;
-                                if (pk.read_at(l0.region_file[key], l0.region_off[key] + start, length, dest + start))
-                                    break;
-                                if (errno == EINTR) continue;
-                                bad.store(true);
-                                break;
-                            }
+                        const int cur_dev = devs[(size_t) di].id;
+                        const int peer_dev = devs[(size_t) tp_share.dev1].id;
+                        if (cudaSetDevice(peer_dev) != cudaSuccess ||
+                            cudaEventSynchronize(c1_share->filled[half]) != cudaSuccess ||
+                            cudaSetDevice(cur_dev) != cudaSuccess) {
+                            tp_share.abort();
+                            err = "DS4_READ_TP_SHARE peer event sync failed";
+                            return false;
                         }
-                    });
-                    if (slices > 1 && !bad.load() && !S.slice_reported) {
+                    }
+                    if (!tasks.empty()) {
+                        c.readers->run((int) tasks.size(), [&](int ti) {
+                            if (bad.load(std::memory_order_relaxed)) return;
+                            const SliceTask& t = tasks[(size_t) ti];
+                            const int expert = l0.host_list[(size_t) (bt.j0 + t.index)];
+                            const size_t key = (size_t) expert;
+                            const uint8_t* source = pool[(size_t) t.index];
+                            if (t.single) {
+                                uint8_t* dest = sb + (size_t) t.index * c.stage_stride;
+                                if (source != nullptr) {
+                                    if (!stage_streamed(l0, mi, expert, dest, source)) bad.store(true);
+                                } else if (!read_split(l0, expert, dest)) {
+                                    bad.store(true);
+                                }
+                            } else {
+                                uint8_t* base = (use_tp_share ? c0_sb : sb) +
+                                                (size_t) t.index * (use_tp_share ? c0_share->stage_stride : c.stage_stride);
+                                for (;;) {
+                                    errno = 0;
+                                    if (pk.read_at(l0.region_file[key], l0.region_off[key] + t.start, t.length,
+                                                   base + t.start))
+                                        break;
+                                    if (errno == EINTR) continue;
+                                    bad.store(true);
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    if (bad.load()) {
+                        if (use_tp_share) tp_share.abort();
+                        err = "reading layer " + std::to_string(l0.il) + "'s experts from the model's files failed";
+                        return false;
+                    }
+                    if (use_tp_share && mi == 0) {
+                        tp_share.publish_ready(half, (int64_t) S.cp);
+                        if (has_disk && !S.tp_share_reported) {
+                            std::fprintf(stderr, "ds4 prompt batches: DS4_READ_TP_SHARE hit\n");
+                            S.tp_share_reported = true;
+                        }
+                    }
+                    if (use_tp_share && mi == 1 && has_disk) {
+                        if (!tp_share.wait_ready(half, (int64_t) S.cp)) {
+                            err = "DS4_READ_TP_SHARE aborted waiting for lead read";
+                            return false;
+                        }
+                    }
+                    if (any_sliced && !S.slice_reported) {
                         std::fprintf(stderr, "ds4 prompt batches: DS4_READ_SLICE hit\n");
                         S.slice_reported = true;
                     }
@@ -7512,11 +7668,15 @@ struct Model::Impl {
                                             pool[(size_t) i]))
                             bad.store(true);
                     });
+                    if (bad.load()) {
+                        if (use_tp_share) tp_share.abort();
+                        err = "reading layer " + std::to_string(l0.il) + "'s experts from the model's files failed";
+                        return false;
+                    }
+                    if (use_tp_share && mi == 0) tp_share.publish_ready(half, (int64_t) S.cp);
                 }
-                if (bad.load()) {
-                    err = "reading layer " + std::to_string(l0.il) + "'s experts from the model's files failed";
-                    return false;
-                }
+            } else if (use_tp_share && mi == 0) {
+                tp_share.publish_ready(half, (int64_t) S.cp);
             }
             for (int i = 0; i < bt.n; ++i) {
                 if (!picked(i)) { ++S.skipped; continue; }
@@ -7526,14 +7686,20 @@ struct Model::Impl {
                     ++S.rows_hist[Streamer::rows_bucket(S.routed_bounds[v + 1] - S.routed_bounds[v])];
                 }
                 uint8_t* dst = c.ring + ((size_t) half * (c.ring_n / P) + i) * c.ring_stride;
-                if (!copy_streamed(l0, mi, l0.host_list[(size_t) (bt.j0 + i)], sb != nullptr ? sb + (size_t) i * c.stage_stride
-                                                                                             : nullptr,
-                                   dst, c.cs, err, pool[(size_t) i] != nullptr))
+                const uint8_t* src_ptr =
+                    (use_tp_share && !shared_disk.empty() && shared_disk[(size_t) i])
+                        ? c0_sb + (size_t) i * c0_share->stage_stride
+                        : (sb != nullptr ? sb + (size_t) i * c.stage_stride : nullptr);
+                if (!copy_streamed(l0, mi, l0.host_list[(size_t) (bt.j0 + i)], src_ptr,
+                                   dst, c.cs, err, pool[(size_t) i] != nullptr)) {
+                    if (use_tp_share) tp_share.abort();
                     return false;
+                }
                 S.pooled += pool[(size_t) i] != nullptr;
                 c.stream_bytes += (double) unit(member(l0, mi));
             }
             CK(cudaEventRecord(c.filled[half], c.cs));
+            if (use_tp_share && mi == 1) tp_share.publish_c1_done(half, (int64_t) S.cp);
             ++S.cp;
             S.done.store(S.cp, std::memory_order_relaxed);
         }
@@ -8549,6 +8715,84 @@ struct Model::Impl {
         }();
         return on;
     }
+    static bool cpu_light_order_on() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_CPU_LIGHT_ORDER");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    static bool cpu_light_prefetch_on() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_CPU_LIGHT_PREFETCH");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    void cl_pf_worker() {
+        std::vector<uint8_t> buf(1ull << 20);
+        uint64_t seen_gen = 0;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(cl_pf_mu);
+                cl_pf_cv.wait(lk, [&] { return cl_pf_stop || cl_pf_gen != seen_gen; });
+                if (cl_pf_stop) return;
+                seen_gen = cl_pf_gen;
+            }
+            const size_t total = cl_pf_tasks.size();
+            for (;;) {
+                if (cl_pf_abort.load(std::memory_order_relaxed)) break;
+                const size_t idx = cl_pf_next.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= total) break;
+                const ClPfTask& t = cl_pf_tasks[idx];
+                if (t.len <= buf.size()) {
+                    (void) pk.read_at(t.file, t.off, t.len, buf.data());
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(cl_pf_mu);
+                if (--cl_pf_active == 0) cl_pf_done_cv.notify_all();
+            }
+        }
+    }
+    void cl_pf_start(const Layer& L0, const std::vector<int>& cold_exps) {
+        if (cold_exps.empty()) return;
+        std::vector<ClPfTask> tasks;
+        tasks.reserve(cold_exps.size() * 12);
+        constexpr uint64_t kPfSlice = 1ull << 20;
+        for (const int e : cold_exps) {
+            const size_t key = (size_t) e;
+            if (key >= L0.region_bytes.size() || key >= L0.region_file.size() || key >= L0.region_off.size()) continue;
+            if (key < L0.esplit.size() && L0.esplit[key]) continue;
+            const int file = L0.region_file[key];
+            const uint64_t off = L0.region_off[key], bytes = L0.region_bytes[key];
+            if (file < 0 || (size_t) file >= pk.maps.size() || pk.maps[(size_t) file].first == nullptr || bytes == 0)
+                continue;
+            if (off > pk.maps[(size_t) file].second || bytes > pk.maps[(size_t) file].second - off) continue;
+            for (uint64_t start = 0; start < bytes; start += kPfSlice) {
+                tasks.push_back({file, off + start, std::min(kPfSlice, bytes - start)});
+            }
+        }
+        if (tasks.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(cl_pf_mu);
+            if (!cl_pf_started) {
+                for (int i = 0; i < kClPfThreads; ++i) cl_pf_thr[(size_t) i] = std::thread([this] { cl_pf_worker(); });
+                cl_pf_started = true;
+            }
+            cl_pf_tasks = std::move(tasks);
+            cl_pf_next.store(0, std::memory_order_relaxed);
+            cl_pf_abort.store(false, std::memory_order_relaxed);
+            cl_pf_active = kClPfThreads;
+            ++cl_pf_gen;
+        }
+        cl_pf_cv.notify_all();
+    }
+    void cl_pf_finish() {
+        cl_pf_abort.store(true, std::memory_order_release);
+        std::unique_lock<std::mutex> lk(cl_pf_mu);
+        cl_pf_done_cv.wait(lk, [&] { return cl_pf_active == 0; });
+    }
     bool cpu_light_ok(const Layer& L0) const {
         return prompt_cpu_light() > 0 && file_experts && NH == 1 && L0.lay.fmt != gg::kFmtMXFP4 &&
                L0.n_cls == 1 && !L0.packed_host && !pools.empty() && pools[0] != nullptr && !c_yd.empty();
@@ -8596,6 +8840,22 @@ struct Model::Impl {
         };
         auto nodes = [&](int n, const std::function<void(int)>* f, int ph) { run_nodes(n, f, ph); };
         auto no_phase = [&](int) {};
+        const bool pf_active = cpu_light_prefetch_on() && !job.cold_exps.empty();
+        if (pf_active) {
+            static bool pf_said = false;
+            if (!pf_said) {
+                std::fprintf(stderr, "ds4 prompt batches: DS4_CPU_LIGHT_PREFETCH hit\n");
+                pf_said = true;
+            }
+            cl_pf_start(*job.L0, job.cold_exps);
+        }
+        struct PfGuard {
+            Impl* self;
+            bool on;
+            ~PfGuard() {
+                if (on) self->cl_pf_finish();
+            }
+        } pf_guard{this, pf_active};
         std::vector<LaneEnt> batch;
         batch.reserve(kSlots);
         size_t idx = 0;
@@ -8636,14 +8896,52 @@ struct Model::Impl {
         }
     }
     bool cpu_light_stage(Dev& d, Chunk& c, const Layer& L0, const std::vector<int>& cv, const std::vector<int>& b,
-                         int T, std::vector<LaneEnt>& ents, std::string& err) {
+                         int T, std::vector<LaneEnt>& ents, std::vector<int>& cold_exps, std::string& err) {
         const int D = g.dim, cap = cpu_light_cap(), R = prompt_cpu_light(), nr = T * L0.k_exp;
         cudaStream_t s = d.st;
-        // Issue kernel readahead upfront since ra_publish() skips cv experts.
-        for (const int v : cv) {
-            const int e = L0.host_list[(size_t) (v - L0.pv_n)];
-            os::advise(pk.fds[(size_t) L0.region_file[(size_t) e]], L0.region_off[(size_t) e],
-                       L0.region_bytes[(size_t) e], true);
+        const bool want_order = cpu_light_order_on();
+        const bool want_pf = cpu_light_prefetch_on();
+        std::vector<int> ordered;
+        const std::vector<int>* work_cv = &cv;
+        cold_exps.clear();
+        if (want_order || want_pf) {
+            ordered = cv;
+            std::vector<char> hot(cv.size(), 1);
+            for (size_t i = 0; i < cv.size(); ++i) {
+                const int e = L0.host_list[(size_t) (cv[i] - L0.pv_n)];
+                hot[i] = os::resident_sampled(file_part(L0, e), (size_t) L0.region_bytes[(size_t) e], 2) ? 1 : 0;
+                if (!hot[i] && want_pf) cold_exps.push_back(e);
+            }
+            if (want_order) {
+                std::vector<int> hot_v, cold_v;
+                hot_v.reserve(cv.size());
+                cold_v.reserve(cv.size());
+                for (size_t i = 0; i < cv.size(); ++i) (hot[i] ? hot_v : cold_v).push_back(cv[i]);
+                ordered.clear();
+                ordered.insert(ordered.end(), hot_v.begin(), hot_v.end());
+                ordered.insert(ordered.end(), cold_v.begin(), cold_v.end());
+                work_cv = &ordered;
+                static bool ord_said = false;
+                if (!ord_said && !hot_v.empty() && !cold_v.empty()) {
+                    std::fprintf(stderr, "ds4 prompt batches: DS4_CPU_LIGHT_ORDER hit\n");
+                    ord_said = true;
+                }
+            }
+            if (!want_pf) {
+                for (size_t i = 0; i < cv.size(); ++i) {
+                    if (hot[i]) continue;
+                    const int e = L0.host_list[(size_t) (cv[i] - L0.pv_n)];
+                    os::advise(pk.fds[(size_t) L0.region_file[(size_t) e]], L0.region_off[(size_t) e],
+                               L0.region_bytes[(size_t) e], true);
+                }
+            }
+        } else {
+            // Issue kernel readahead upfront since ra_publish() skips cv experts.
+            for (const int v : cv) {
+                const int e = L0.host_list[(size_t) (v - L0.pv_n)];
+                os::advise(pk.fds[(size_t) L0.region_file[(size_t) e]], L0.region_off[(size_t) e],
+                           L0.region_bytes[(size_t) e], true);
+            }
         }
         if (c.cl_hx == nullptr) {
             const bool ok =
@@ -8679,7 +8977,7 @@ struct Model::Impl {
         ents.clear();
         ents.reserve(cv.size());
         int p = 0;
-        for (const int v : cv) {
+        for (const int v : *work_cv) {
             const int e = L0.host_list[(size_t) (v - L0.pv_n)];
             const int r0 = b[(size_t) v], r1 = b[(size_t) v + 1];
             int r = r0;
@@ -8702,7 +9000,7 @@ struct Model::Impl {
         light_gather(c.cl_hx, c.x, c.row_tok, c.cl_dprow, p, D, s);
         return true;
     }
-    void cpu_light_kick(Chunk& c, const Layer& L0, std::vector<LaneEnt>&& ents) {
+    void cpu_light_kick(Chunk& c, const Layer& L0, std::vector<LaneEnt>&& ents, std::vector<int>&& cold_exps) {
         {
             std::lock_guard<std::mutex> lk(cl_mu);
             if (!cl_thr.joinable()) cl_thr = std::thread([this] { cpu_light_loop(); });
@@ -8711,6 +9009,7 @@ struct Model::Impl {
             job.L0 = &L0;
             job.c = &c;
             job.ents = std::move(ents);
+            job.cold_exps = std::move(cold_exps);
             cl_q.push_back(std::move(job));
         }
         cl_cv.notify_one();
@@ -23286,12 +23585,13 @@ struct Model::Impl {
             }
         } cl_join{this, &c, false};
         std::vector<LaneEnt> cl_ents;
-        if (cl_sent && !cpu_light_stage(d, c, L0, cv, b, T, cl_ents, err)) return false;
+        std::vector<int> cl_cold;
+        if (cl_sent && !cpu_light_stage(d, c, L0, cv, b, T, cl_ents, cl_cold, err)) return false;
         if (lt_sent) {
             // Kick CPU worker right after the single host sync, before queueing helper kernels on CUDA2.
             if (!light_send(d, c, L0, lv, b, T, err, [&] {
                     if (cl_sent) {
-                        cpu_light_kick(c, L0, std::move(cl_ents));
+                        cpu_light_kick(c, L0, std::move(cl_ents), std::move(cl_cold));
                         cl_join.armed = true;
                     }
                 }))
@@ -23299,7 +23599,7 @@ struct Model::Impl {
         } else if (cl_sent) {
             CK(cudaEventRecord(c.cl_g, s));
             CK(cudaEventSynchronize(c.cl_g));
-            cpu_light_kick(c, L0, std::move(cl_ents));
+            cpu_light_kick(c, L0, std::move(cl_ents), std::move(cl_cold));
             cl_join.armed = true;
         }
         if (S.skips(wp.k)) {
@@ -23759,10 +24059,17 @@ struct Model::Impl {
         for (int il = 0; il < g.nl && !trunk_participant; ++il)
             for (int m = 0; m < L[(size_t) il].nm; ++m)
                 trunk_participant = trunk_participant || member(L[(size_t) il], m).dev == di;
+        bool tp_done_ok = false;
         struct AtEnd {   // (Model::where: every way out of the run)
             Chunk& c;
-            ~AtEnd() { c.at.store("its part of the run ended", std::memory_order_relaxed); }
-        } at_end_{c};
+            TpReadShare& tps;
+            int di;
+            bool& done_ok;
+            ~AtEnd() {
+                c.at.store("its part of the run ended", std::memory_order_relaxed);
+                if (!done_ok && tps.active && (di == tps.dev0 || di == tps.dev1)) tps.abort();
+            }
+        } at_end_{c, tp_share, di, tp_done_ok};
         c.at_k.store(-1, std::memory_order_relaxed);
         c.at_il.store(-1, std::memory_order_relaxed);
         c.at.store("starting a run of chunks", std::memory_order_relaxed);
@@ -24179,6 +24486,7 @@ struct Model::Impl {
                                  "9-16:%zu 17-32:%zu 33-64:%zu 65+:%zu\n",
                          devs[(size_t) di].id, S.rows_hist[0], S.rows_hist[1], S.rows_hist[2], S.rows_hist[3],
                          S.rows_hist[4], S.rows_hist[5], S.rows_hist[6], S.rows_hist[7]);
+        tp_done_ok = true;
         return true;
     }
 
@@ -25995,6 +26303,27 @@ struct Model::Impl {
                                            per, err)) {
             part_failed = true;
             return false;
+        }
+        {
+            bool tp_ok = read_slice && read_tp_share && !lm && !part_run &&
+                         groups.size() == 1 && groups[0].mem.size() == 2;
+            int d0 = -1, d1 = -1;
+            if (tp_ok) {
+                d0 = groups[0].mem[0];
+                d1 = groups[0].mem[1];
+                Chunk* c0p = (d0 >= 0 && (size_t) d0 < chunks.size()) ? chunks[(size_t) d0].get() : nullptr;
+                Chunk* c1p = (d1 >= 0 && (size_t) d1 < chunks.size()) ? chunks[(size_t) d1].get() : nullptr;
+                tp_ok = c0p != nullptr && c1p != nullptr && c0p->stage != nullptr && c1p->stage != nullptr &&
+                        !c0p->flow && !c1p->flow && c0p->ring_n == c1p->ring_n &&
+                        c0p->stage_stride == c1p->stage_stride;
+                for (const Layer& l : L) {
+                    if (!tp_ok) break;
+                    if (l.mtp || away(l.il)) continue;
+                    tp_ok = l.nm == 2 && l.lay.fmt != gg::kFmtMXFP4 &&
+                            member(l, 0).dev == d0 && member(l, 1).dev == d1;
+                }
+            }
+            tp_share.reset(tp_ok, d0, d1);
         }
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, &run, &errs] {
