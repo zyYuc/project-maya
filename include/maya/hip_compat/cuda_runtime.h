@@ -78,6 +78,7 @@ inline hipError_t cudaHostAlloc(T** p, size_t bytes, unsigned int flags) {
 #define cudaHostAlloc hipHostMalloc
 #endif  // MAYA_HIP_WAVE64
 #define cudaFuncAttributeMaxDynamicSharedMemorySize hipFuncAttributeMaxDynamicSharedMemorySize
+#define cudaFuncAttributes hipFuncAttributes
 #define cudaGetDevice hipGetDevice
 #define cudaGetDeviceCount hipGetDeviceCount
 #define cudaGetDeviceProperties hipGetDeviceProperties
@@ -143,6 +144,10 @@ inline hipError_t malloc_host(T** pointer, size_t bytes) {
 }
 }  // namespace maya::hip_compat
 
+template <typename Kernel>
+inline hipError_t cudaFuncGetAttributes(hipFuncAttributes* attr, Kernel kernel) {
+    return hipFuncGetAttributes(attr, reinterpret_cast<const void*>(kernel));
+}
 template <typename Kernel>
 inline hipError_t cudaFuncSetAttribute(Kernel kernel, hipFuncAttribute attribute, int value) {
     return hipFuncSetAttribute(reinterpret_cast<const void*>(kernel), attribute, value);
