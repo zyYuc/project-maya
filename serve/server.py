@@ -3480,6 +3480,14 @@ class RequestStat:
     def __init__(self):
         self.first_token = None
         self.spec_off = False                           # it asked for no drafting (spec=1)
+        self.generated = 0
+        self.phase = "reading the prompt"
+        self.tool = None
+        self.tail = ""
+        self.prompt_tokens = 0
+        self.started = None
+        self.max_tokens = None
+        self.holding = False
         self.base = None                                # (time, generated) at the window's start: the rate counts from it
         self.samples = collections.deque(maxlen=4096)   # the samples inside the window, oldest first
 
@@ -3538,6 +3546,7 @@ class Service:
         self.active = 0                                 # requests with the engine now (several: READY multi=<n>)
         self.current_requests: set[RequestStat] = set()  # the requests decoding now: first token to the end of run()
         self.latest_request: RequestStat | None = None  # the request that last got the engine
+        self._holding: list[RequestStat] = []           # slot holders in acquisition order (latest last)
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
@@ -5142,10 +5151,22 @@ class Service:
             print(f"[maya] a malformed tool call, sent on as written instead of failing the answer "
                   f"({len(body)} characters): {body!r}", flush=True)
 
+    def _restore_latest_locked(self):
+        """status_lock held: restore latest_request and summary status to the newest remaining slot holder."""
+        nxt = self._holding[-1] if self._holding else None
+        self.latest_request = nxt
+        if nxt is not None:
+            self.status.update(phase=nxt.phase, prompt_tokens=nxt.prompt_tokens, generated=nxt.generated,
+                               started=nxt.started if nxt.started is not None else self.status.get("started"),
+                               tool=nxt.tool, tail=nxt.tail, max_tokens=nxt.max_tokens)
+
     def _note(self, n, evs, stat):
         with self.status_lock:
+            is_latest = self.latest_request is None or stat is self.latest_request
             s = self.status
-            s["generated"] = n
+            stat.generated = n
+            if is_latest:
+                s["generated"] = n
             now = time.time()
             if stat.first_token is None:
                 stat.first_token = now
@@ -5153,14 +5174,20 @@ class Service:
             stat.note(now, n)                           # this request's window over the last RATE_WINDOW_S
             for ev in evs:
                 if ev.kind == "reasoning":
-                    s["phase"] = "thinking"
+                    stat.phase = "thinking"
                 elif ev.kind == "content":
-                    s["phase"] = "answering"
+                    stat.phase = "answering"
                 elif ev.kind == "tool_start":
-                    s["phase"], s["tool"] = f"writing a tool call: {ev.call.name}", ev.call.name
+                    stat.phase = f"writing a tool call: {ev.call.name}"
+                    stat.tool = ev.call.name
                 elif ev.kind == "tool_call":
-                    s["phase"] = "tool call complete"
-                s["tail"] = (s["tail"] + (ev.text or ""))[-600:]
+                    stat.phase = "tool call complete"
+                stat.tail = (stat.tail + (ev.text or ""))[-600:]
+                if is_latest:
+                    s["phase"] = stat.phase
+                    if ev.kind == "tool_start":
+                        s["tool"] = stat.tool
+                    s["tail"] = stat.tail
 
     def _progress(self, last_print, every=1.0):
         """A progress line in the server window every `every` seconds while a request runs."""
@@ -5714,12 +5741,17 @@ class Service:
                     continue
                 break
             with self.status_lock:
-                mine = dict(self.status)
                 stat.clear()                            # queued again: not decoding, so no part of the live rate
+                self.current_requests.discard(stat)
+                stat.holding = False
+                if stat in self._holding:
+                    self._holding.remove(stat)
                 self.active -= 1
                 hold[1] = False
                 self.status["busy"] = self.active > 0
                 self.status["queued"] += 1
+                if stat is self.latest_request:
+                    self._restore_latest_locked()
             waiting = self.fifo.waiting()
             place = self.fifo.yield_place(units=1)      # in line, and the place free, in one step: behind whoever waits now
             hold[0] = False
@@ -5740,9 +5772,17 @@ class Service:
                 self.active += 1
                 self.touch_telemetry()
                 hold[1] = True
-                self.status.update({k: mine[k] for k in ("busy", "phase", "prompt_tokens", "started", "tool", "tail",
-                                                         "max_tokens") if k in mine},
-                                   generated=len(produced))
+                stat.holding = True
+                if stat in self._holding:
+                    self._holding.remove(stat)
+                self._holding.append(stat)
+                stat.generated = len(produced)
+                self.latest_request = stat
+                if stat.first_token is not None:
+                    self.current_requests.add(stat)
+                self.status.update(busy=True, phase=stat.phase, prompt_tokens=stat.prompt_tokens,
+                                   generated=stat.generated, started=stat.started,
+                                   tool=stat.tool, tail=stat.tail, max_tokens=stat.max_tokens)
             if self.stopping or cancel.is_set():
                 break
             if hasattr(self.engine, "alive") and not self.engine.alive():   # it died in the request in between
@@ -5889,14 +5929,25 @@ class Service:
                 self.ensure_engine()   # after an idle unload, or issue #27: it died in an earlier request
                 self.engine_for(self.alone_reason(sampling, emb))   # (two GPUs: what runs on the AMD GPU alone)
                 with self.status_lock:
-                    self.status.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
-                                       started=time.time(), tool=None, tail="", max_tokens=max_new)
+                    my_started = time.time()
+                    stat.started = my_started
+                    stat.prompt_tokens = len(ids)
+                    stat.generated = 0
+                    stat.phase = "reading the prompt"
+                    stat.tool = None
+                    stat.tail = ""
+                    stat.max_tokens = max_new
+                    stat.holding = True
+                    if stat in self._holding:
+                        self._holding.remove(stat)
+                    self._holding.append(stat)
+                    self.status.update(busy=True, phase=stat.phase, prompt_tokens=stat.prompt_tokens, generated=0,
+                                       started=my_started, tool=None, tail="", max_tokens=max_new)
                     self.latest_request = stat
                     self.active += 1
                     self.touch_telemetry()
                     counted = hold[1] = True
-                    my_started = self.status["started"]
-                    self.last_request_at = time.time()
+                    self.last_request_at = my_started
                 before = getattr(self.engine, "last", None)
                 last_print = time.time()
                 # the thinking budget goes to the engine with the request: a reasoning block still open after that many
@@ -6475,7 +6526,12 @@ class Service:
                     self.status["queued"] -= 1
                 if hold[1]:
                     hold[1] = False
+                    stat.holding = False
+                    if stat in self._holding:
+                        self._holding.remove(stat)
                     self.active -= 1
+                    if stat is self.latest_request:
+                        self._restore_latest_locked()
                 self.status["busy"] = self.active > 0
             if book is not None and self.savings is not None:
                 self.savings.add(*book[:3], who=book[3])
