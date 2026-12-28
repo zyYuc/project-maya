@@ -2936,7 +2936,7 @@ class SliceRestart(unittest.TestCase):
         from unittest import mock
         svc, eng = self._svc(restart_s=0.01, claims=1)
         with mock.patch.dict(os.environ, {"MAYA_FAIR_SLICE_S": "0.005"}):
-            out = list(svc._sliced([1, 2, 3], 4, {}, threading.Event(), None, [False, False], {}))
+            out = list(svc._sliced([1, 2, 3], 4, {}, threading.Event(), None, [False, False], RequestStat()))
         self.assertEqual(len(out), 4)                 # 2 tokens, the slice; the restart; 2 more
         self.assertEqual(eng.restarts, 1)
         self.assertTrue(eng.lock_held)                # (a bare restart() ran off the lock: False)
@@ -2949,7 +2949,7 @@ class SliceRestart(unittest.TestCase):
         def run():
             start.wait()
             try:
-                outs.append(list(svc._sliced([1, 2, 3], 4, {}, threading.Event(), None, [False, False], {})))
+                outs.append(list(svc._sliced([1, 2, 3], 4, {}, threading.Event(), None, [False, False], RequestStat())))
             except Exception as e:                    # noqa: BLE001 - the thread's failure goes to the assert
                 errs.append(e)
 
