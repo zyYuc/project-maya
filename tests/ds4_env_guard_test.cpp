@@ -117,7 +117,7 @@ int main() {
 
     // ---- 4. 非 DS4_ 前缀变量一律跳过，不误伤 ----
     {
-        FakeEnv env{"PATH=/usr/bin", "MAYA_MODEL=/models/x", "MAYA_HOST=192.168.5.227", "MAYA_PORT=8000",
+        FakeEnv env{"PATH=/usr/bin", "MAYA_MODEL=/models/x", "MAYA_HOST=127.0.0.1", "MAYA_PORT=8000",
                     "MAYA_MIXED_HELPER=1", "MAYA_MIXED_MARGIN_GB=2", "STRATA_DS4_REUSE_CHECK=1", "DS4=1",
                     "DS4X=1", "MAYA_DS4=1", "MAYA_DS4X=1", "ds4_reuse_check=1", "XDS4_FOO=1", "CUBLAS_WORKSPACE_CONFIG=:4096:8"};
         const auto r = scan_env_table(env.data());
