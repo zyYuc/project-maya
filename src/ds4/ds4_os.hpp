@@ -31,6 +31,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -65,7 +66,7 @@ inline fd_t open_ro(const std::string& path) {
 /// The same file opened for unbuffered reads (Linux: O_DIRECT - no page cache, the disk straight into the buffer;
 /// kBadFd where the filesystem refuses it, or on Windows, whose unbuffered reads of a mapped file take a slow path)
 inline fd_t open_direct(const std::string& path) {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
     (void) path;
     return kBadFd;
 #else
@@ -298,6 +299,50 @@ inline bool replace_file(const std::string& from, const std::string& to) {
     return std::rename(from.c_str(), to.c_str()) == 0;
 #endif
 }
+
+class file_lock {
+public:
+    explicit file_lock(const std::string& path) {
+#if defined(_WIN32)
+        h_ = (void*) ::CreateFileW(wide(path + ".lock").c_str(), GENERIC_READ | GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h_ != nullptr && h_ != (void*) INVALID_HANDLE_VALUE) {
+            OVERLAPPED ov{};
+            ::LockFileEx((HANDLE) h_, LOCKFILE_EXCLUSIVE_LOCK, 0, ~0u, ~0u, &ov);
+        } else {
+            h_ = nullptr;
+        }
+#else
+        fd_ = ::open((path + ".lock").c_str(), O_RDWR | O_CREAT, 0666);
+        if (fd_ >= 0) ::flock(fd_, LOCK_EX);
+#endif
+    }
+    ~file_lock() {
+#if defined(_WIN32)
+        if (h_ != nullptr) {
+            OVERLAPPED ov{};
+            ::UnlockFileEx((HANDLE) h_, 0, ~0u, ~0u, &ov);
+            ::CloseHandle((HANDLE) h_);
+        }
+#else
+        if (fd_ >= 0) {
+            ::flock(fd_, LOCK_UN);
+            ::close(fd_);
+        }
+#endif
+    }
+    file_lock(const file_lock&) = delete;
+    file_lock& operator=(const file_lock&) = delete;
+
+private:
+#if defined(_WIN32)
+    void* h_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
+};
+
 inline void close_fd(fd_t f) {
     if (f == kBadFd) return;
 #if defined(_WIN32)
@@ -418,6 +463,8 @@ inline void advise(fd_t f, uint64_t off, uint64_t n, bool need) {
     }
     if (off > UINT64_MAX - n) return;
     (void) unlock_range(base + off, n);
+#elif defined(__APPLE__)
+    (void) f, (void) off, (void) n, (void) need;
 #else
     posix_fadvise((int) f, (off_t) off, (off_t) n, need ? POSIX_FADV_WILLNEED : POSIX_FADV_DONTNEED);
 #endif
@@ -468,6 +515,8 @@ inline uint64_t release_copied_cache(fd_t f, const void* mapped_base, uint64_t o
     const DWORD error = GetLastError();
     // Microsoft's Working Set documentation: unlocked pages are removed even though the call reports NOT_LOCKED.
     return unlocked || error == ERROR_NOT_LOCKED ? end - begin : 0;
+#elif defined(__APPLE__)
+    return 0;
 #else
     return posix_fadvise((int) f, (off_t) begin, (off_t) (end - begin), POSIX_FADV_DONTNEED) == 0
                ? end - begin : 0;
@@ -498,7 +547,7 @@ inline void prefetch(const std::vector<std::pair<const void*, size_t>>& ranges) 
 /// Whether every page of [p, p + n) of a file's mapping is in the page cache (Linux mincore; elsewhere false: the
 /// caller reads buffered anyway, which the cache serves)
 inline bool resident(const void* p, size_t n) {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
     (void) p, (void) n;
     return false;
 #else
@@ -531,6 +580,9 @@ inline bool resident_sampled(const void* p, size_t bytes, int samples = 8) {
     for (int i = 0; i < samples; ++i)
         if (!w[i].VirtualAttributes.Valid) return false;
     return true;
+#elif defined(__APPLE__)
+    (void) pg, (void) a, (void) span;
+    return false;
 #else
     for (int i = 0; i < samples; ++i) {
         unsigned char v = 0;
@@ -581,8 +633,12 @@ inline void drop_cached(const std::vector<std::pair<uint8_t*, size_t>>& maps, co
 #else
     for (const auto& m : maps)
         if (m.first != nullptr && m.second > 0) madvise((void*) m.first, m.second, MADV_DONTNEED);
+#if defined(__APPLE__)
+    (void) fds;
+#else
     for (fd_t f : fds)
         if (f != kBadFd) posix_fadvise((int) f, 0, 0, POSIX_FADV_DONTNEED);
+#endif
 #endif
 }
 
@@ -600,6 +656,9 @@ inline void* anon_alloc(size_t bytes, int node, int nodes, bool thp = true) {
 #else
     void* m = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (m == MAP_FAILED) return nullptr;
+#if defined(__APPLE__)
+    (void) node, (void) nodes, (void) thp;
+#else
     if (thp) madvise(m, bytes, MADV_HUGEPAGE);
     if (node >= 0 && nodes > 1) {
         unsigned long mask[4] = {0, 0, 0, 0};
@@ -613,6 +672,7 @@ inline void* anon_alloc(size_t bytes, int node, int nodes, bool thp = true) {
                                      "(a container needs SYS_NICE)\n", node, std::strerror(errno));
         }
     }
+#endif
     return m;
 #endif
 }
@@ -678,7 +738,7 @@ inline uint64_t node_room_short(const NodeMem& m, uint64_t need, uint64_t slack,
 /// allocation the node cannot serve ends in the kernel's OOM killer, #507).  Returns the file cache released, bytes
 /// (0: nothing to do, or the node cannot be bound - a container without SYS_NICE).  Linux only.
 inline uint64_t node_make_room(int node, uint64_t need, int threads) {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
     (void) node, (void) need, (void) threads;
     return 0;
 #else
@@ -766,7 +826,7 @@ inline uint64_t huge2m_free() {
 /// reserved at the call, so a mapping it returns does not fault for want of them later; nullptr: the pool cannot hold
 /// it (or Windows).  Unlike a transparent-huge-page arena, a pin (cudaHostRegister) of it keeps its 2 MB pages.
 inline void* huge_alloc(size_t bytes, int node, int nodes, size_t* got) {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
     (void) bytes, (void) node, (void) nodes, (void) got;
     return nullptr;
 #else
@@ -791,6 +851,8 @@ inline void* huge_alloc(size_t bytes, int node, int nodes, size_t* got) {
 inline void pin_self(int cpu) {
 #if defined(_WIN32)
     if (cpu >= 0 && cpu < 64) SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << cpu);
+#elif defined(__APPLE__)
+    (void) cpu;
 #else
     cpu_set_t set;
     CPU_ZERO(&set);
@@ -801,6 +863,8 @@ inline void pin_self(int cpu) {
 inline void pin_thread(std::thread& t, int cpu) {
 #if defined(_WIN32)
     if (cpu >= 0 && cpu < 64) SetThreadAffinityMask((HANDLE) t.native_handle(), (DWORD_PTR) 1 << cpu);
+#elif defined(__APPLE__)
+    (void) t, (void) cpu;
 #else
     cpu_set_t set;
     CPU_ZERO(&set);

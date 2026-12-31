@@ -8,7 +8,10 @@
 // memory and the copy), the GPU's time an expert after the wait, and a read from the disk for experts not in RAM.
 #pragma once
 
+#include "ds4_os.hpp"
+
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -161,6 +164,7 @@ inline std::string cal_get(const std::string& file, const std::string& key) {
 }
 template <class Replace>
 inline void cal_put(const std::string& file, const std::string& key, const std::string& vals, Replace replace) {
+    const os::file_lock lock(file);
     std::string keep;
     if (FILE* f = std::fopen(file.c_str(), "r")) {
         char line[4096];
@@ -171,7 +175,7 @@ inline void cal_put(const std::string& file, const std::string& key, const std::
         std::fclose(f);
     }
     if (!vals.empty()) keep += key + "\t" + vals + "\n";
-    const std::string tmp = file + ".tmp";
+    const std::string tmp = file + ".tmp." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     if (FILE* f = std::fopen(tmp.c_str(), "w")) {
         const bool ok = std::fputs(keep.c_str(), f) >= 0;
         if (std::fclose(f) == 0 && ok && replace(tmp, file)) return;

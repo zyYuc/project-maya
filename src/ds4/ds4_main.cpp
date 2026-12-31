@@ -1287,6 +1287,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             slot_drop(best);
             return 0;
         }
+        {
+            const auto& loaded_tokens = m.tokens();
+            if (loaded_tokens.size() != whole_len ||
+                !std::equal(loaded_tokens.begin(), loaded_tokens.end(), slots[best].tokens.begin())) {
+                note("taking a conversation back failed (its tokens are not the ones kept with it) - reading its prompt again");
+                m.reset();
+                slot_drop(best);
+                return 0;
+            }
+        }
         if (len < whole_len && !(m.restore((int64_t) len) && (size_t) m.pos() == len)) {
             note("going back to token " + std::to_string(len) + " of a kept conversation failed - reading its prompt again");
             m.reset();

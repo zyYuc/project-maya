@@ -527,7 +527,7 @@ private:
             if (file < 0 || file >= (int) fds.size() || file >= (int) paths_.size()) return os::kBadFd;
             if (fds[(size_t) file] == os::kBadFd) {
                 fds[(size_t) file] = os::open_ro(paths_[(size_t) file]);
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__APPLE__)
                 // MAYA_DS4_EG_RANDOM=1 (opt-in, DS4_EG_RANDOM too): no readahead on this
                 // reader's descriptors.  A row is ~1-2 KB at a hashed offset, so a buffered read's readahead window is
                 // mostly waste that can push the CPU lane's experts out of the page cache (a 2x MI50 box with 62 GiB,

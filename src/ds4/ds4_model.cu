@@ -20,6 +20,7 @@
 #include "ds4_pdl.cuh"   // (MAYA_DS4_GRAPHS: the launch hooks the window's graphs journal through)
 #include "../core/ablate_capture.hpp"   // (MAYA_ABLATE_CAPTURE: the direction fitting's read-out)
 #include "ds4_engram_io.hpp"
+#include "ds4_engram_check.hpp"
 #include "ds4_draft_placement.hpp"
 #include "ds4_draft_vram.hpp"
 #include "ds4_embedding_f16.hpp"
@@ -38,6 +39,7 @@
 #include "ds4_peer_vmm.hpp"          // (MAYA_DS4_PEER_VMM: peer access per allocation, not per context)
 #include "ds4_lt.hpp"
 #include "ds4_marks.hpp"
+#include "ds4_slot_check.hpp"
 #include "ds4_markov_q8.hpp"
 #include "ds4_multi_attn.hpp"
 #include "ds4_mv_any.hpp"
@@ -526,14 +528,21 @@ struct Pack {
             return false;
         }
         std::vector<char> buf(1 << 16);
+        bool bad_tensors = false;
         while (std::fgets(buf.data(), (int) buf.size(), f) != nullptr) {
             char* s = buf.data();
             if (s[0] == 'f') {   // file <i> <name>
                 char name[4096];
                 int i = 0;
                 if (std::sscanf(s, "file %d %4095s", &i, name) == 2) {
+                    if (i < 0 || i > (1 << 16)) {
+                        bad_tensors = true;
+                        continue;
+                    }
                     if ((int) files.size() <= i) files.resize((size_t) i + 1);
                     files[(size_t) i] = name;
+                } else {
+                    bad_tensors = true;
                 }
                 continue;
             }
@@ -545,17 +554,41 @@ struct Pack {
             const char* fi = ::strtok_r(nullptr, " \n", &save);
             const char* off = ::strtok_r(nullptr, " \n", &save);
             const char* nb = ::strtok_r(nullptr, " \n", &save);
-            if (name == nullptr || nb == nullptr) continue;
+            if (name == nullptr || dt == nullptr || fi == nullptr || off == nullptr || nb == nullptr) {
+                bad_tensors = true;
+                continue;
+            }
+            char* fi_end = nullptr;
+            const long fi_n = std::strtol(fi, &fi_end, 10);
+            if (fi_end == fi || *fi_end != '\0' || fi_n < 0 || fi_n > (1 << 16)) {
+                bad_tensors = true;
+                continue;
+            }
             Tensor x;
             x.dtype = dt;
-            x.file = std::atoi(fi);
+            x.file = (int) fi_n;
             x.off = std::strtoull(off, nullptr, 10);
             x.bytes = std::strtoull(nb, nullptr, 10);
             while (const char* dim = ::strtok_r(nullptr, " \n", &save)) x.shape.push_back(std::atoll(dim));
             t.emplace(name, std::move(x));
         }
         std::fclose(f);
-        for (const std::string& fn : files) {
+        if (bad_tensors) {
+            err = d + "/tensors.txt: malformed file / tensor line";
+            return false;
+        }
+        for (const auto& [name, tensor] : t)
+            if (tensor.file < 0 || tensor.file >= (int) files.size()) {
+                err = d + "/tensors.txt: tensor " + name + " names file " + std::to_string(tensor.file) +
+                      ", not listed (the pack has " + std::to_string(files.size()) + ")";
+                return false;
+            }
+        for (size_t fi = 0; fi < files.size(); ++fi) {
+            const std::string& fn = files[fi];
+            if (fn.empty()) {
+                err = d + "/tensors.txt: file " + std::to_string(fi) + ": no name";
+                return false;
+            }
             const std::string p = model_dir + "/" + fn;
             const os::fd_t fd = os::open_ro(p);
             if (fd == os::kBadFd) {
@@ -589,23 +622,31 @@ struct Pack {
         }
         char magic[4];
         int32_t hdr[6];
-        bool ok = std::fread(magic, 1, 4, e) == 4 && std::memcmp(magic, "DSE1", 4) == 0 &&
+        std::error_code ec;
+        const uint64_t flen = std::filesystem::file_size(d + "/engram.bin", ec);
+        bool ok = !ec && std::fread(magic, 1, 4, e) == 4 && std::memcmp(magic, "DSE1", 4) == 0 &&
                   std::fread(hdr, 4, 6, e) == 6;
         if (ok) {
-            eg_vocab = hdr[0], eg_layers = hdr[1], eg_ngram = hdr[2], eg_heads = hdr[3], eg_hd = hdr[4], eg_pad = hdr[5];
-            const int cols = (eg_ngram - 1) * eg_heads;
-            eg_map.resize((size_t) eg_vocab);
-            eg_mult.resize((size_t) eg_layers * eg_ngram);
-            eg_primes.resize((size_t) eg_layers * cols);
-            eg_off.resize((size_t) eg_layers * cols);
-            ok = std::fread(eg_map.data(), 4, eg_map.size(), e) == eg_map.size() &&
-                 std::fread(eg_mult.data(), 8, eg_mult.size(), e) == eg_mult.size() &&
-                 std::fread(eg_primes.data(), 8, eg_primes.size(), e) == eg_primes.size() &&
-                 std::fread(eg_off.data(), 8, eg_off.size(), e) == eg_off.size();
+            uint64_t cols = 0;
+            ok = engram_header_ok(hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], flen, cols) &&
+                 cols <= (uint64_t) INT_MAX;
+            if (ok) {
+                eg_vocab = hdr[0], eg_layers = hdr[1], eg_ngram = hdr[2], eg_heads = hdr[3], eg_hd = hdr[4],
+                eg_pad = hdr[5];
+                const int cols_i = (int) cols;
+                eg_map.resize((size_t) eg_vocab);
+                eg_mult.resize((size_t) eg_layers * eg_ngram);
+                eg_primes.resize((size_t) eg_layers * cols_i);
+                eg_off.resize((size_t) eg_layers * cols_i);
+                ok = std::fread(eg_map.data(), 4, eg_map.size(), e) == eg_map.size() &&
+                     std::fread(eg_mult.data(), 8, eg_mult.size(), e) == eg_mult.size() &&
+                     std::fread(eg_primes.data(), 8, eg_primes.size(), e) == eg_primes.size() &&
+                     std::fread(eg_off.data(), 8, eg_off.size(), e) == eg_off.size();
+            }
         }
         std::fclose(e);
         if (!ok) {
-            err = d + "/engram.bin: unreadable";
+            err = d + "/engram.bin: unreadable or damaged header";
             return false;
         }
         return true;
@@ -632,12 +673,16 @@ struct Pack {
         return it == t.end() ? nullptr : &it->second;
     }
     bool read_at(int file, uint64_t off, uint64_t n, void* dst) const {   // (any thread; side by side where pfds is)
+        if (file < 0 || (size_t) file >= fds.size()) return false;
         if ((size_t) file < pfds.size() && pfds[(size_t) file] != os::kBadFd)
             return os::pread_par(pfds[(size_t) file], dst, n, off);
         return os::pread_full(fds[(size_t) file], dst, n, off);
     }
     bool read(const Tensor& x, void* dst) const { return read_at(x.file, x.off, x.bytes, dst); }
-    const uint8_t* at(int file, uint64_t off) const { return maps[(size_t) file].first + off; }   // (gguf: mapped)
+    const uint8_t* at(int file, uint64_t off) const {
+        if (file < 0 || (size_t) file >= maps.size()) return nullptr;
+        return maps[(size_t) file].first + off;
+    }
 };
 
 // ------------------------------------------------------------------ geometry
@@ -2544,7 +2589,6 @@ struct Model::Impl {
     // (back_grp: the group that takes the trunk's last layers after another group's, DS4_SPLIT's n@g - the head's
     //  group then, but idle between its two runs of layers, while that other group works: its turn over there)
     int back_grp = -1;
-    // Only devices in a multi-group pipeline have an off-turn idle window; swap_go / rc_go fence single-group copies.
     bool copy_open(int di, unsigned w) const {
         const int gi = devs[(size_t) di].grp;
         if (idle_ev.empty() || !copy_uses_idle_fence(groups.size(), gi, devs[(size_t) head_dev].grp, back_grp) ||
@@ -4318,6 +4362,24 @@ struct Model::Impl {
                   std::to_string(g.ix_hd) + ", experts per token " + std::to_string(g.k_exp) + ")";
             return false;
         }
+        if (pk.eg_vocab != g.vocab || (int) g.eg_layers.size() != pk.eg_layers) {
+            err = o.pack + "/ds4.txt and engram.bin: Engram geometry does not match (vocab " +
+                  std::to_string(g.vocab) + " vs " + std::to_string(pk.eg_vocab) + ", layers " +
+                  std::to_string(g.eg_layers.size()) + " vs " + std::to_string(pk.eg_layers) + ")";
+            return false;
+        }
+        for (size_t index = 0; index < g.eg_layers.size(); ++index) {
+            const int id = g.eg_layers[index];
+            if (id < 0 || id >= g.nl) {
+                err = o.pack + "/ds4.txt: Engram layer " + std::to_string(id) + " out of range";
+                return false;
+            }
+            for (size_t prior = 0; prior < index; ++prior)
+                if (g.eg_layers[prior] == id) {
+                    err = o.pack + "/ds4.txt: Engram layer " + std::to_string(id) + " listed twice";
+                    return false;
+                }
+        }
         freqs_win = rope_freqs(g.rd, 0, g.rope_theta, g.factor, g.beta_fast, g.beta_slow);
         freqs_comp = rope_freqs(g.rd, g.orig_ctx, g.comp_theta, g.factor, g.beta_fast, g.beta_slow);
 
@@ -5802,6 +5864,10 @@ struct Model::Impl {
             for (int li = 0; li < pk.eg_layers; ++li) {
                 eg_win.emplace_back(new EgBatch());
                 const Tensor* tw = pk.get("layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.weight");
+                if (tw == nullptr) {
+                    err = "Engram layer " + std::to_string(g.eg_layers[(size_t) li]) + ": table missing";
+                    return false;
+                }
                 const bool q6k = tw != nullptr && tw->dtype == "Q6_K", iq4 = tw != nullptr && tw->dtype == "IQ4_NL";
                 const bool q5k = tw != nullptr && tw->dtype == "Q5_K";   // (unsloth's UD-IQ2_XXS, UD-Q2_K_XL)
                 const bool fp8 = tw != nullptr && (tw->dtype == "MXFP8" || tw->dtype == "F8_E4M3");
@@ -12827,8 +12893,7 @@ struct Model::Impl {
         }
         for (size_t i = 0; i < pics.size(); ++i) {   // (the caller's marks: its state's pictures, in prompt order)
             const PicMark& k = pics[i];
-            if (k.start < 0 || k.len == 0 || k.start + (int64_t) k.len > pos ||
-                (i > 0 && k.start <= pics[i - 1].start)) {
+            if (!slot_mark_ok(k.start, k.len, (uint64_t) pos) || (i > 0 && k.start <= pics[i - 1].start)) {
                 err = "a picture's mark (span " + std::to_string(k.start) + " + " + std::to_string(k.len) +
                       ") is not in the state, or the marks are out of order";
                 return 0;
@@ -12981,6 +13046,11 @@ struct Model::Impl {
         std::vector<int32_t> toks_in((size_t) n);
         std::memcpy(toks_in.data(), data + off, (size_t) n * 4);
         off += (size_t) n * 4;
+        for (int32_t token : toks_in)
+            if (!slot_token_ok(token, g.vocab)) {
+                err = "a token in the slot is not this model's";
+                return false;
+            }
         std::vector<PicMark> marks;
         {
             uint64_t np = 0;
@@ -13005,8 +13075,7 @@ struct Model::Impl {
                 std::memcpy(&m.hash, data + off + 8, 8);
                 std::memcpy(&m.len, data + off + 16, 8);
                 off += 24;
-                if (m.start < 0 || m.len == 0 || m.start + (int64_t) m.len > n_pos ||
-                    (k > 0 && m.start <= marks[(size_t) k - 1].start)) {
+                if (!slot_mark_ok(m.start, m.len, n) || (k > 0 && m.start <= marks[(size_t) k - 1].start)) {
                     err = "the slot's pictures are damaged";
                     return false;
                 }
