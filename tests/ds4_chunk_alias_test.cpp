@@ -57,20 +57,20 @@ int main() {
     for (const auto value : {"", "-1", "2", "1bad"}) CHECK(!chunk_alias_requested(value));
     const ChunkAliasPolicy supported{true, true, true, true, false, false, false, true};
     CHECK(chunk_alias_allowed(supported));
+    auto with_engram = supported;
+    with_engram.engram = true;
+    CHECK(chunk_alias_allowed(with_engram));
     for (auto flag : {&ChunkAliasPolicy::requested, &ChunkAliasPolicy::chunk_path, &ChunkAliasPolicy::tp2,
-                      &ChunkAliasPolicy::exl3,
-                      &ChunkAliasPolicy::engram, &ChunkAliasPolicy::diagnostics, &ChunkAliasPolicy::host_reduce,
+                      &ChunkAliasPolicy::exl3, &ChunkAliasPolicy::diagnostics, &ChunkAliasPolicy::host_reduce,
                       &ChunkAliasPolicy::fused_acc}) {
-        auto policy = supported;
-        policy.*flag = !(policy.*flag);
-        CHECK(!chunk_alias_allowed(policy) && chunk_alias_fallback(policy) != nullptr);
+        for (auto policy : {supported, with_engram}) {
+            policy.*flag = !(policy.*flag);
+            CHECK(!chunk_alias_allowed(policy) && chunk_alias_fallback(policy) != nullptr);
+        }
     }
     auto fallback = supported;
     fallback.chunk_path = false;
     CHECK(std::strcmp(chunk_alias_fallback(fallback), "no chunk path") == 0);
-    fallback = supported;
-    fallback.engram = true;
-    CHECK(std::strcmp(chunk_alias_fallback(fallback), "Engram enabled") == 0);
     fallback = supported;
     fallback.diagnostics = true;
     CHECK(std::strcmp(chunk_alias_fallback(fallback), "diagnostic mode") == 0);
@@ -85,6 +85,9 @@ int main() {
     CHECK(std::strcmp(chunk_alias_fallback(fallback), "requires supported DS4_FUSED_MOE_ACC=1") == 0);
 
     const ChunkRowShape target{16384, 5120, 4, 1152, 1280, 512, 128, 128, 512, 32, 8, true, false, 0};
+    constexpr size_t eg_ngram = 4, eg_heads = 8, eg_hd = 256;
+    constexpr size_t eg_per = (eg_ngram - 1) * eg_heads * (eg_hd + eg_hd / 32);
+    static_assert(eg_per == 6336);
     for (const size_t rows : {1, 7, 16, 257, 1024, 8191, 16384, 32768}) {
         for (const bool first : {false, true}) {
             auto shape = target;
@@ -108,9 +111,22 @@ int main() {
             CHECK(compact.regions[Row::sh16].live(Phase::shared) && compact.regions[Row::y].live(Phase::routed));
             shape.parity = true;
             CHECK(original_offsets(shape, chunk_row_layout(shape, true)));
-            shape.parity = false;
-            shape.engram_row_bytes = 24 * (128 + 4);
+            shape.engram_row_bytes = eg_per;
             CHECK(original_offsets(shape, chunk_row_layout(shape, true)));
+            shape.parity = false;
+            const auto baseline = chunk_row_layout(shape, false);
+            const auto active = chunk_row_layout(shape, chunk_alias_allowed(with_engram));
+            CHECK(original_offsets(shape, baseline) && disjoint(active, baseline));
+            CHECK(active.original_bytes == baseline.bytes && active.bytes < baseline.bytes);
+            const auto& engram = active.regions[Row::eg_rows];
+            CHECK(engram.bytes == (rows * eg_per + 255) / 256 * 256);
+            CHECK(active.bytes == compact.bytes + engram.bytes);
+            for (const auto field : {Row::mix, Row::a_pre, Row::a_post, Row::a_comb, Row::f_pre, Row::f_post,
+                                     Row::f_comb, Row::glog, Row::acc64, Row::eg_rows})
+                CHECK(active.regions[field].stage == Stage::persistent);
+            for (const auto& region : active.regions)
+                if (region.stage != Stage::persistent && region.bytes)
+                    CHECK(engram.offset + engram.bytes <= region.offset || region.offset + region.bytes <= engram.offset);
         }
     }
     for (auto field : {&ChunkRowShape::rows, &ChunkRowShape::dim, &ChunkRowShape::q_lora, &ChunkRowShape::ff}) {
@@ -118,10 +134,14 @@ int main() {
         shape.*field = 0;
         CHECK(original_offsets(shape, chunk_row_layout(shape, true)));
     }
-    const auto layout = chunk_row_layout(target, true);
+    auto model = target;
+    model.engram_row_bytes = eg_per;
+    const auto layout = chunk_row_layout(model, chunk_alias_allowed(with_engram));
+    CHECK(layout.regions[Row::eg_rows].bytes == 103809024);
     const size_t saved = layout.original_bytes - layout.bytes;
     constexpr size_t half_expert = 5567232;
     CHECK(saved == 662838272 && saved / half_expert == 119);
+    std::printf("Engram: %zu B/row, %zu B/GPU (persistent)\n", eg_per, layout.regions[Row::eg_rows].bytes);
     std::printf("TP2 C=16384 D=5120 FF=1152 q_lora=1280: %zu -> %zu B, saved %zu B (%.3f MiB), %.3f K2=5 half-slots/GPU\n",
                 layout.original_bytes, layout.bytes, saved, saved / 1048576.0, double(saved) / half_expert);
     std::puts("ds4_chunk_alias_test: OK");

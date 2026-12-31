@@ -25,7 +25,6 @@ inline bool chunk_alias_requested(const char* value) {
 inline const char* chunk_alias_fallback(const ChunkAliasPolicy& policy) {
     if (!policy.requested) return "switch off";
     if (!policy.chunk_path) return "no chunk path";
-    if (policy.engram) return "Engram enabled";
     if (policy.diagnostics) return "diagnostic mode";
     if (!policy.tp2 || !policy.exl3) return "requires one TP2 EXL3 group";
     if (policy.host_reduce) return "host reduction uses y";
@@ -84,7 +83,7 @@ inline ChunkRowLayout chunk_row_layout(const ChunkRowShape& shape, bool alias) {
     ChunkRowLayout layout;
     const size_t rows = shape.rows, dim = shape.dim, width = shape.ff, hd = shape.hd;
     const size_t picks = rows * shape.picks;
-    alias = alias && !shape.parity && !shape.engram_row_bytes && rows && dim && width && shape.q_lora && hd &&
+    alias = alias && !shape.parity && rows && dim && width && shape.q_lora && hd &&
             shape.index_hd && shape.hc && shape.picks && shape.topk_stride && shape.cand_stride;
     std::array<size_t, static_cast<size_t>(Stage::persistent) + 1> cursors{};
     const auto put = [&](Field field, size_t bytes, Stage stage = Stage::persistent) {
@@ -131,7 +130,7 @@ inline ChunkRowLayout chunk_row_layout(const ChunkRowShape& shape, bool alias) {
     put(Field::h16, rows * width * 2, Stage::routed);
     put(Field::y, (rows * dim + 32) * 4, Stage::routed);
     put(Field::emb, shape.has_first ? rows * dim * 2 : 0, Stage::entry);
-    put(Field::eg_rows, rows * shape.engram_row_bytes);
+    put(Field::eg_rows, rows * shape.engram_row_bytes, Stage::persistent);
     layout.bytes = cursors.back();
     if (alias) {
         for (auto& region : layout.regions)
