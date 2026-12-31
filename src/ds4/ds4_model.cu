@@ -5868,15 +5868,15 @@ struct Model::Impl {
                     err = "Engram layer " + std::to_string(g.eg_layers[(size_t) li]) + ": table missing";
                     return false;
                 }
-                const bool q6k = tw != nullptr && tw->dtype == "Q6_K", iq4 = tw != nullptr && tw->dtype == "IQ4_NL";
-                const bool q5k = tw != nullptr && tw->dtype == "Q5_K";   // (unsloth's UD-IQ2_XXS, UD-Q2_K_XL)
-                const bool fp8 = tw != nullptr && (tw->dtype == "MXFP8" || tw->dtype == "F8_E4M3");
+                const bool q6k = tw->dtype == "Q6_K", iq4 = tw->dtype == "IQ4_NL";
+                const bool q5k = tw->dtype == "Q5_K";   // (unsloth's UD-IQ2_XXS, UD-Q2_K_XL)
+                const bool fp8 = tw->dtype == "MXFP8" || tw->dtype == "F8_E4M3";
                 if (((q6k || q5k) && pk.eg_hd % 256 != 0) || ((iq4 || fp8) && pk.eg_hd % 32 != 0)) {
                     err = "Engram layer " + std::to_string(g.eg_layers[(size_t) li]) + ": " + tw->dtype + " rows of " +
                           std::to_string(pk.eg_hd) + " values (not whole blocks)";
                     return false;
                 }
-                if (tw != nullptr && !q6k && !q5k && !iq4 && tw->dtype != "MXFP8" && tw->dtype != "F8_E4M3") {
+                if (!q6k && !q5k && !iq4 && !fp8) {
                     err = "Engram layer " + std::to_string(g.eg_layers[(size_t) li]) + ": tables in " + tw->dtype +
                           " (the engine reads Q6_K, Q5_K, IQ4_NL, MXFP8 or FP8)";
                     return false;

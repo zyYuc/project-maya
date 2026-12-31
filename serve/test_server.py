@@ -523,6 +523,14 @@ class StableToolOrder(unittest.TestCase):
         self.assertEqual(self.names(oa("t_web", "t_read")), ["t_web", "t_read"])     # another set: its own first order
         self.assertEqual(self.names(oa("t_read", "t_web")), ["t_web", "t_read"])
 
+    def test_anthropic_rejects_invalid_tool_entries(self):
+        from serve.frontend import anthropic_to_messages
+
+        for invalid in (None, {}, {"name": 42}, {"name": ""}):
+            with self.subTest(tool=invalid), self.assertRaises(ValueError):
+                anthropic_to_messages({"messages": [{"role": "user", "content": "q"}],
+                                       "tools": [{"name": "lookup"}, invalid]}, deepseek=True)
+
     def test_left_as_sent(self):
         from serve.frontend import stable_tool_order
         dup = [{"name": "t_dup"}, {"name": "t_x"}, {"name": "t_dup"}]

@@ -958,8 +958,13 @@ def anthropic_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = Fal
             if calls:
                 out["tool_calls"] = calls
             messages.append(out)
-    tools = [{"name": t["name"], "description": t.get("description", ""),
-              "parameters": t.get("input_schema", {})} for t in req.get("tools") or []] or None
+    validated_tools = []
+    for tool in req.get("tools") or []:
+        if not isinstance(tool, dict) or not isinstance(tool.get("name"), str) or not tool["name"]:
+            raise ValueError("each tool needs a name (a non-empty string)")
+        validated_tools.append({"name": tool["name"], "description": tool.get("description", ""),
+                                "parameters": tool.get("input_schema", {})})
+    tools = validated_tools or None
     tools = stable_tool_order(tools)   # DeepSeek renders tools at the prompt's head too
     if isinstance(req.get("tool_choice"), dict) and req["tool_choice"].get("type") == "none":
         tools = None
