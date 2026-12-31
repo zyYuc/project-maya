@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <utility>
 
 namespace maya::ds4 {
@@ -67,6 +68,10 @@ inline bool discard_failed_cache_swap(bool ready, bool& pending, int& incoming, 
     incoming = -1;
     --inflight;
     return true;
+}
+
+inline bool copy_uses_idle_fence(std::size_t group_count, int dev_group, int head_group, int back_group) {
+    return group_count > 1 && !(dev_group == head_group && dev_group != back_group);
 }
 
 }  // namespace maya::ds4

@@ -175,5 +175,20 @@ int main() {
             if (fail_d2h_wait == 0) assert(copied_out[1] == 0);
         }
     }
+    {
+        assert(!maya::ds4::copy_uses_idle_fence(0, 0, 0, -1));
+        assert(!maya::ds4::copy_uses_idle_fence(1, 0, 0, -1));
+        assert(!maya::ds4::copy_uses_idle_fence(1, 0, 0, 0));
+
+        assert(maya::ds4::copy_uses_idle_fence(2, 0, 1, -1));
+        assert(!maya::ds4::copy_uses_idle_fence(2, 1, 1, -1));
+
+        assert(maya::ds4::copy_uses_idle_fence(2, 0, 0, 0));
+        assert(maya::ds4::copy_uses_idle_fence(2, 1, 0, 0));
+
+        assert(maya::ds4::copy_uses_idle_fence(3, 0, 2, -1));
+        assert(maya::ds4::copy_uses_idle_fence(3, 1, 2, -1));
+        assert(!maya::ds4::copy_uses_idle_fence(3, 2, 2, -1));
+    }
     std::puts("ds4_cache_swap_test: ok");
 }
