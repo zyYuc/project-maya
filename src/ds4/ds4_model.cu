@@ -13,6 +13,7 @@
 #include "ds4_model.hpp"
 #include "ds4_adapt.hpp"
 #include "ds4_borrow.hpp"
+#include "ds4_chunk_alias.hpp"
 #include "ds4_cache_swap.hpp"
 #include "ds4_cpu_exl3.hpp"
 #include "ds4_ablate.hpp"
@@ -1368,6 +1369,7 @@ struct Model::Impl {
     std::atomic<unsigned> win_now{0};   // (the last decode window's win_seq, for the copy threads)
     // the chunked prompt path (threads mode): chunk tokens a pass, runs shorter than chunk_min in windows
     int chunk = 0, chunk_min = 512;
+    bool chunk_alias_active = false;
     static constexpr int kFlowChunkMin = 2;   // chunk_min with every device's layers on the flow (see load)
     // --prefill-chunk at most (route() runs in kVlRows-row slabs).  The default stays kVlRows: a 16384-token chunk
     // reads a 16K prompt's experts once instead of twice (V100: 461.8 -> 321.3 s, 736 -> 506 GB read) but its buffers
@@ -5924,6 +5926,7 @@ struct Model::Impl {
         // --parallel: the other conversations' rings, partial groups and KV (before the experts: they take what is left)
         if (!alloc_seqs(err)) return false;
         // the chunked prompt path's buffers (before the experts: they take what is left)
+        configure_chunk_alias();
         if (chunk > 0) alloc_chunks_fit();
         // the CPU lane's experts read in place (decided above): how much of them the load reads ahead, from what VRAM
         // now leaves over
@@ -5987,6 +5990,7 @@ struct Model::Impl {
         // the experts: VRAM slots in what each device has left (after the PCIe lane's staging slots), the rest on the host
         if (!lane_alloc(err)) return false;
         if (!place_experts(err)) return false;
+        report_chunk_alias();
         if (helper_id >= 0 && !helper_select(err)) return false;
         if (!load_experts(err)) return false;
         if (!lent_ram_init(err)) return false;
@@ -6495,6 +6499,86 @@ struct Model::Impl {
     size_t chunk_hand_bytes() const {
         return (size_t) chunk * ((size_t) g.hc * g.dim * 4 + 8 * 4 + topk_stride() * 4 + cand_stride() * 4);
     }
+    void configure_chunk_alias() {
+        chunk_alias_active = false;
+        const char* value = ds4_env("DS4_CHUNK_ALIAS");
+        if (value == nullptr || std::strcmp(value, "0") == 0) return;
+        if (!chunk_alias_requested(value) || chunk <= 0) {
+            std::fprintf(stderr, "ds4: DS4_CHUNK_ALIAS fallback: %s\n",
+                         chunk <= 0 ? "chunk path disabled" : "expected 0 or 1");
+            return;
+        }
+        ChunkAliasPolicy policy;
+        policy.requested = true;
+        policy.chunk_path = chunk > 0;
+        policy.exl3 = !pk.gguf;
+        policy.engram = !g.eg_layers.empty() || pk.eg_layers > 0;
+        int trunk_group = -1;
+        for (const Layer& layer : L) {
+            if (layer.mtp) continue;
+            if (trunk_group < 0) trunk_group = layer.grp;
+            if (layer.grp != trunk_group || layer.nm != 2 || layer.n_cls != 1 || layer.lay.fmt != 0) {
+                policy.exl3 = false;
+                break;
+            }
+        }
+        policy.tp2 = trunk_group >= 0 && groups[(size_t) trunk_group].mem.size() == 2;
+        const char* f16_check = ds4_env("DS4_PROMPT_F16_CHECK");
+        policy.diagnostics = dump_h || dump_l || dump_r || dump_y || dump_d || acc_dump || prof_on || layout_probe ||
+                             index_check || topk_check || ds4_env("DS4_CHECK_LEND") != nullptr ||
+                             (f16_check != nullptr && std::atoi(f16_check) != 0);
+        policy.host_reduce = policy.tp2 && groups[(size_t) trunk_group].hred != nullptr;
+        policy.fused_acc = ds4_fused_moe_acc_on();
+        if (chunk_alias_allowed(policy)) {
+            for (const Layer& layer : L) {
+                if (layer.mtp) continue;
+                for (int member_index = 0; member_index < layer.nm; ++member_index) {
+                    const Layer& device_layer = member(layer, member_index);
+                    if (cudaSetDevice(devs[(size_t) device_layer.dev].id) != cudaSuccess) {
+                        policy.fused_acc = false;
+                        break;
+                    }
+                    x3::SetArgs args{};
+                    args.lay = device_layer.hlay;
+                    policy.fused_acc = policy.fused_acc && x3::set_down_fused_supported(args);
+                }
+                if (!policy.fused_acc) break;
+            }
+        }
+        chunk_alias_active = chunk_alias_allowed(policy);
+        if (!chunk_alias_active)
+            std::fprintf(stderr, "ds4: DS4_CHUNK_ALIAS=1 fallback: %s\n", chunk_alias_fallback(policy));
+    }
+
+    ChunkRowLayout chunk_rows(const Chunk& buffers, int rows) const {
+        const size_t eg_hd = (size_t) pk.eg_hd;
+        const size_t eg_bytes = buffers.has_eg ? (size_t) (pk.eg_ngram - 1) * pk.eg_heads * (eg_hd + eg_hd / 32) : 0;
+        return chunk_row_layout({(size_t) rows, (size_t) g.dim, (size_t) g.hc, (size_t) buffers.FF,
+                                 (size_t) g.q_lora, (size_t) g.hd, (size_t) g.ix_hd, (size_t) g.win,
+                                 topk_stride(), cand_stride(), kPicks, buffers.has_first, chunk_par(), eg_bytes},
+                                chunk_alias_active);
+    }
+
+    void report_chunk_alias() const {
+        if (!chunk_alias_active) return;
+        if (chunk <= 0) {
+            std::fprintf(stderr, "ds4: DS4_CHUNK_ALIAS=1 fallback: no chunks fit\n");
+            return;
+        }
+        for (size_t device = 0; device < chunks.size(); ++device) {
+            const Chunk& buffers = *chunks[device];
+            const int rows = buffers.borrow ? chunk : buffers.C;
+            const auto layout = chunk_rows(buffers, rows);
+            const size_t saved = layout.original_bytes - layout.bytes;
+            if (!saved) {
+                std::fprintf(stderr, "ds4: CUDA%d DS4_CHUNK_ALIAS=1 fallback: unsupported row layout\n", devs[device].id);
+                continue;
+            }
+            std::fprintf(stderr, "ds4: CUDA%d DS4_CHUNK_ALIAS=1 %s rows=%d: %.3f -> %.3f MiB, saved %zu B (%.3f MiB)\n",
+                         devs[device].id, buffers.borrow ? "borrowed" : "own", rows, layout.original_bytes / 1048576.0,
+                         layout.bytes / 1048576.0, saved, saved / 1048576.0);
+        }
+    }
 
     // the chunk path's device buffers, laid out from base (nullptr: only their bytes counted): `part` 1 those of a fixed
     // size (the attention's and the indexer's slabs, the weights' FP16 reconstructions, Engram's slabs), 2 those of C rows
@@ -6506,9 +6590,9 @@ struct Model::Impl {
             if (base != nullptr) p = (T*) (base + off);
             off += align256(n * sizeof(T));
         };
-        const size_t Z = (size_t) C, D = (size_t) g.dim, H = (size_t) g.hc, HD = (size_t) g.hd, A = (size_t) c.A,
+        const size_t D = (size_t) g.dim, H = (size_t) g.hc, A = (size_t) c.A,
                      AI = (size_t) c.AI, ss = (size_t) o.max_context + 64, HQ = (size_t) c.HQ, OG = (size_t) c.OG,
-                     FF = (size_t) c.FF, ES = 256, cols = (size_t) (pk.eg_ngram - 1) * pk.eg_heads,
+                     ES = 256, cols = (size_t) (pk.eg_ngram - 1) * pk.eg_heads,
                      ehd = (size_t) pk.eg_hd;
         if (part & 1) {
             put(c.q, A * HQ), put(c.o, A * HQ), put(c.o16, A * HQ), put(c.oa, A * OG * g.o_lora);
@@ -6517,19 +6601,27 @@ struct Model::Impl {
             if (c.has_eg) put(c.eg_x, ES * cols * ehd), put(c.eg_x16, ES * cols * ehd), put(c.eg_kv, ES * (H + 1) * D);
         }
         if (part & 2) {
-            put(c.h, Z * H * D), put(c.x, Z * D), put(c.acc, Z * D), put(c.x16, Z * D), put(c.qr, Z * g.q_lora);
-            put(c.acc64, chunk_par() ? Z * D : 0);
-            put(c.qr16, Z * g.q_lora), put(c.kvr, Z * HD), put(c.ckr, Z * HD), put(c.cgr, Z * HD);
-            put(c.latent, (Z + 2) * HD), put(c.lat16, (Z + 2) * HD), put(c.ikr, (Z + 2) * g.ix_hd);
-            put(c.ext, ((size_t) g.win + Z) * HD), put(c.iw, Z * 64), put(c.topk, Z * topk_stride());
-            put(c.cand, Z * cand_stride()), put(c.mix, Z * 32), put(c.a_pre, Z * 8), put(c.a_post, Z * 8);
-            put(c.a_comb, Z * 64), put(c.f_pre, Z * 8), put(c.f_post, Z * 8), put(c.f_comb, Z * 64), put(c.pre, Z * 8);
-            put(c.glog, Z * 1024), put(c.ridx, Z * kPicks), put(c.rw, Z * kPicks), put(c.row_tok, Z * kPicks);
-            put(c.row_w, Z * kPicks);
-            put(c.pos, Z * kPicks), put(c.sg, Z * FF), put(c.su, Z * FF), put(c.sh16, Z * FF), put(c.h16, Z * FF);
-            put(c.y, Z * D + 32);   // (+32: allreduce_dma's FP16 pieces in it)
-            if (c.has_first) put(c.emb, Z * D);
-            if (c.has_eg) put(c.eg_rows, Z * cols * (ehd + ehd / 32));
+            const auto layout = chunk_rows(c, C);
+            if (base != nullptr) {
+                using Row = ChunkRowLayout;
+                const auto bind = [&](auto*& ptr, Row::Field field) {
+                    using Element = std::remove_reference_t<decltype(*ptr)>;
+                    ptr = reinterpret_cast<Element*>(base + off + layout.regions[field].offset);
+                };
+                bind(c.h, Row::h), bind(c.x, Row::x), bind(c.acc, Row::acc), bind(c.x16, Row::x16);
+                bind(c.qr, Row::qr), bind(c.acc64, Row::acc64), bind(c.qr16, Row::qr16), bind(c.kvr, Row::kvr);
+                bind(c.ckr, Row::ckr), bind(c.cgr, Row::cgr), bind(c.latent, Row::latent), bind(c.lat16, Row::lat16);
+                bind(c.ikr, Row::ikr), bind(c.ext, Row::ext), bind(c.iw, Row::iw);
+                bind(c.topk, Row::topk), bind(c.cand, Row::cand), bind(c.mix, Row::mix);
+                bind(c.a_pre, Row::a_pre), bind(c.a_post, Row::a_post), bind(c.a_comb, Row::a_comb);
+                bind(c.f_pre, Row::f_pre), bind(c.f_post, Row::f_post), bind(c.f_comb, Row::f_comb), bind(c.pre, Row::pre);
+                bind(c.glog, Row::glog), bind(c.ridx, Row::ridx), bind(c.rw, Row::rw), bind(c.row_tok, Row::row_tok);
+                bind(c.row_w, Row::row_w), bind(c.pos, Row::pos), bind(c.sg, Row::sg), bind(c.su, Row::su);
+                bind(c.sh16, Row::sh16), bind(c.h16, Row::h16), bind(c.y, Row::y);
+                if (c.has_first) bind(c.emb, Row::emb);
+                if (c.has_eg) bind(c.eg_rows, Row::eg_rows);
+            }
+            off += layout.bytes;
         }
         return off;
     }
